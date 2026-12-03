@@ -41,6 +41,17 @@ pub(crate) fn sample_entry_for(params: &CodecParameters) -> Result<SampleEntry> 
         "aac" => aac_entry(params),
         "h264" => h264_entry(params),
         "mjpeg" => mjpeg_entry(params),
+        // MPEG-4 Systems visual streams: an `mp4v` entry whose `esds`
+        // names the format by objectTypeIndication (ISO/IEC 14496-1
+        // Table 5). MPEG-4 Visual carries its configuration (the
+        // headers down to the VOL) as DecoderSpecificInfo; MPEG-1 / -2
+        // video and JPEG 2000 repeat theirs in the stream. 0x61 is
+        // MPEG-2 Main Profile, the entry for a stream whose profile the
+        // parameters do not state.
+        "mpeg4video" => mp4v_entry(params, 0x20, true),
+        "mpeg1video" => mp4v_entry(params, 0x6A, false),
+        "mpeg2video" => mp4v_entry(params, 0x61, false),
+        "jpeg2000" => mp4v_entry(params, 0x6E, false),
         // Video codecs whose sample entry is the shared VisualSampleEntry
         // preamble plus one mandatory configuration-record child box.
         // The extradata is the config-record bytes exactly as this
@@ -136,6 +147,36 @@ fn mjpeg_entry(params: &CodecParameters) -> Result<SampleEntry> {
         body,
     })
 }
+
+/// `mp4v` sample entry (ISO/IEC 14496-14 §5.6): the VisualSampleEntry
+/// preamble and an `esds` whose DecoderConfigDescriptor has the visual
+/// stream type and the given objectTypeIndication. `with_config` puts
+/// the stream's extradata in as DecoderSpecificInfo.
+fn mp4v_entry(params: &CodecParameters, oti: u8, with_config: bool) -> Result<SampleEntry> {
+    let codec = params.codec_id.as_str();
+    if params.media_type != MediaType::Video {
+        return Err(Error::invalid(format!("mp4 muxer: {codec} must be video")));
+    }
+    let (Some(width), Some(height)) = (params.width, params.height) else {
+        return Err(Error::invalid(format!(
+            "mp4 muxer: {codec} requires width and height"
+        )));
+    };
+    let config: &[u8] = if with_config { &params.extradata } else { &[] };
+    let mut body = visual_preamble(width, height).to_vec();
+    body.extend_from_slice(&write_simple_box(
+        b"esds",
+        &build_esds_body(STREAM_TYPE_VISUAL, oti, config),
+    ));
+    Ok(SampleEntry {
+        fourcc: *b"mp4v",
+        body,
+    })
+}
+
+/// ISO/IEC 14496-1 Table 6 streamType values.
+const STREAM_TYPE_VISUAL: u8 = 0x04;
+const STREAM_TYPE_AUDIO: u8 = 0x05;
 
 /// 28-byte AudioSampleEntryV0 preamble.
 fn audio_preamble(channels: u16, sample_size: u16, sample_rate: u32) -> [u8; 28] {
@@ -309,7 +350,7 @@ fn aac_entry(params: &CodecParameters) -> Result<SampleEntry> {
     // ObjectTypeIndication = 0x40 (AAC). See ISO/IEC 14496-1 §7.2.6.
     body.extend_from_slice(&write_simple_box(
         b"esds",
-        &build_esds_body(0x40, &params.extradata),
+        &build_esds_body(STREAM_TYPE_AUDIO, 0x40, &params.extradata),
     ));
 
     Ok(SampleEntry {
@@ -408,13 +449,55 @@ fn h263_entry(params: &CodecParameters) -> Result<SampleEntry> {
     })
 }
 
-/// Opus sample entry (`Opus` + `dOps`). This crate's demuxer surfaces the
-/// dOps config as the Ogg `OpusHead` a decoder reads (RFC 7845 §5.1), so
-/// the write side turns an OpusHead back into the dOps body ("Encapsulation
-/// of Opus in ISO Base Media File Format" §4.3.2): version 0 instead of the
-/// magic and version, pre-skip, input rate and output gain big-endian, the
-/// channel mapping as is (FFmpeg's `mov_write_dops_tag`). Extradata without
-/// the magic is taken to already be the dOps body.
+/// Rebuild the RFC 7845 §5.1 identification header from an
+/// OpusSpecificBox (`dOps`) body.
+///
+/// The box holds the same fields as the header — channel count,
+/// pre-skip, input sample rate, output gain, mapping family and, for a
+/// non-zero family, the stream counts and channel mapping — without the
+/// `OpusHead` magic, with a version byte of 0 and with the multi-byte
+/// fields in big-endian order; the header has version 1 and
+/// little-endian fields. `None` when the body is shorter than the fixed
+/// fields.
+pub(crate) fn opus_head_from_dops(dops: &[u8]) -> Option<Vec<u8>> {
+    if dops.len() < 11 {
+        return None;
+    }
+    let mut head = Vec::with_capacity(8 + dops.len());
+    head.extend_from_slice(b"OpusHead");
+    head.push(1);
+    head.push(dops[1]);
+    head.extend_from_slice(&[dops[3], dops[2]]);
+    head.extend_from_slice(&[dops[7], dops[6], dops[5], dops[4]]);
+    head.extend_from_slice(&[dops[9], dops[8]]);
+    head.extend_from_slice(&dops[10..]);
+    Some(head)
+}
+
+/// The inverse of [`opus_head_from_dops`]: the `dOps` body for an
+/// identification header (`OpusHead` magic included).
+fn dops_from_opus_head(head: &[u8]) -> Option<Vec<u8>> {
+    let h = head.strip_prefix(b"OpusHead")?;
+    if h.len() < 11 {
+        return None;
+    }
+    let mut dops = Vec::with_capacity(h.len());
+    dops.push(0);
+    dops.push(h[1]);
+    dops.extend_from_slice(&[h[3], h[2]]);
+    dops.extend_from_slice(&[h[7], h[6], h[5], h[4]]);
+    dops.extend_from_slice(&[h[9], h[8]]);
+    dops.extend_from_slice(&h[10..]);
+    Some(dops)
+}
+
+/// Opus sample entry (`Opus` + `dOps`). The stream's extradata is the
+/// RFC 7845 §5.1 identification header (`OpusHead`…), which is what the
+/// demuxer reports and what an Ogg source hands over; it is rewritten
+/// into the box's big-endian layout. Extradata without the magic — or
+/// with the magic in front of a version-0 body, the form earlier
+/// releases of this crate reported — is taken to be the `dOps` body
+/// already.
 fn opus_entry(params: &CodecParameters) -> Result<SampleEntry> {
     if params.media_type != MediaType::Audio {
         return Err(Error::invalid("mp4 muxer: opus must be audio"));
@@ -430,26 +513,18 @@ fn opus_entry(params: &CodecParameters) -> Result<SampleEntry> {
             "mp4 muxer: opus stream missing extradata (OpusHead / dOps config)",
         ));
     }
-    let too_short = || Error::invalid("mp4 muxer: opus extradata too short for a dOps config");
+    let converted;
     let dops_body = match params.extradata.strip_prefix(b"OpusHead") {
-        Some(head) => {
-            if head.len() < 11 {
-                return Err(too_short());
-            }
-            let mut dops = vec![0, head[1]];
-            dops.extend_from_slice(&u16::from_le_bytes([head[2], head[3]]).to_be_bytes());
-            dops.extend_from_slice(
-                &u32::from_le_bytes([head[4], head[5], head[6], head[7]]).to_be_bytes(),
-            );
-            dops.extend_from_slice(&u16::from_le_bytes([head[8], head[9]]).to_be_bytes());
-            dops.extend_from_slice(&head[10..]);
-            dops
+        Some(rest) if rest.first() == Some(&0) => rest,
+        Some(_) => {
+            converted = dops_from_opus_head(&params.extradata)
+                .ok_or_else(|| Error::invalid("mp4 muxer: opus identification header too short"))?;
+            &converted[..]
         }
-        None if params.extradata.len() >= 11 => params.extradata.clone(),
-        None => return Err(too_short()),
+        None => &params.extradata[..],
     };
     let mut body = audio_preamble(channels, 16, sample_rate).to_vec();
-    body.extend_from_slice(&write_simple_box(b"dOps", &dops_body));
+    body.extend_from_slice(&write_simple_box(b"dOps", dops_body));
     Ok(SampleEntry {
         fourcc: *b"Opus",
         body,
@@ -545,7 +620,10 @@ fn mp3_entry(params: &CodecParameters) -> Result<SampleEntry> {
         .sample_rate
         .ok_or_else(|| Error::invalid("mp4 muxer: mp3 requires sample_rate"))?;
     let mut body = audio_preamble(channels, 16, sample_rate).to_vec();
-    body.extend_from_slice(&write_simple_box(b"esds", &build_esds_body(0x6B, &[])));
+    body.extend_from_slice(&write_simple_box(
+        b"esds",
+        &build_esds_body(STREAM_TYPE_AUDIO, 0x6B, &[]),
+    ));
     Ok(SampleEntry {
         fourcc: *b"mp4a",
         body,
@@ -571,9 +649,8 @@ fn g711_entry(params: &CodecParameters, fourcc: [u8; 4]) -> Result<SampleEntry> 
 /// Build an `esds` FullBox body: 4 bytes version/flags then the
 /// ES_Descriptor wrapping a DecoderConfigDescriptor (with the given
 /// `objectTypeIndication` and optional DecoderSpecificInfo bytes) and an
-/// SLConfigDescriptor (predefined = 2). ISO/IEC 14496-1 §7.2.6; streamType
-/// is always audio (0x05) here.
-fn build_esds_body(oti: u8, dsi_bytes: &[u8]) -> Vec<u8> {
+/// SLConfigDescriptor (predefined = 2). ISO/IEC 14496-1 §7.2.6.
+fn build_esds_body(stream_type: u8, oti: u8, dsi_bytes: &[u8]) -> Vec<u8> {
     // DecoderSpecificInfo (tag 0x05) — omitted entirely when empty.
     let mut dsi = Vec::new();
     if !dsi_bytes.is_empty() {
@@ -587,7 +664,7 @@ fn build_esds_body(oti: u8, dsi_bytes: &[u8]) -> Vec<u8> {
     dcd.push(0x04);
     append_ber_length(&mut dcd, 13 + dsi.len() as u32);
     dcd.push(oti);
-    dcd.push((0x05 << 2) | 0x01); // streamType audio | upstream=0 | reserved=1
+    dcd.push((stream_type << 2) | 0x01); // streamType | upstream=0 | reserved=1
     dcd.extend_from_slice(&[0, 0, 0]); // bufferSizeDB (u24) = 0
     dcd.extend_from_slice(&[0, 0, 0, 0]); // maxBitrate = 0
     dcd.extend_from_slice(&[0, 0, 0, 0]); // avgBitrate = 0
@@ -828,22 +905,40 @@ mod tests {
     }
 
     #[test]
-    fn opus_entry_writes_a_big_endian_dops_from_opushead() {
-        // OpusHead after its magic: version 1, 2 channels, pre-skip 312,
-        // 48 kHz input, gain 0, mapping family 0, all little-endian.
-        let head = [1u8, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0];
-        let dops = [0u8, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0];
+    fn opus_entry_rewrites_the_identification_header() {
+        // RFC 7845 §5.1 header: version 1, 2 channels, pre-skip 312,
+        // 48 kHz, gain -2, mapping family 0 — little-endian fields.
+        let head = [1u8, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0xFE, 0xFF, 0];
+        // The box: version 0 and the same fields big-endian.
+        let dops = [0u8, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0xFF, 0xFE, 0];
         let mut extradata = b"OpusHead".to_vec();
         extradata.extend_from_slice(&head);
         let e = sample_entry_for(&audio_params("opus", &extradata)).unwrap();
         assert_eq!(&e.fourcc, b"Opus");
         assert_eq!(e.body.len(), 28 + 8 + dops.len());
         assert_eq!(&e.body[32..36], b"dOps");
-        assert_eq!(&e.body[36..], &dops, "dOps is version 0 and big-endian");
+        assert_eq!(&e.body[36..], &dops);
+        assert_eq!(opus_head_from_dops(&dops).unwrap(), extradata);
 
-        // Extradata already without the magic is taken verbatim.
+        // A mapping table (family 1: stream count, coupled count, one
+        // byte a channel) is carried across unchanged.
+        let mut surround = b"OpusHead".to_vec();
+        surround.extend_from_slice(&[1, 6, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 1]);
+        surround.extend_from_slice(&[4, 2, 0, 4, 1, 2, 3, 5]);
+        let mut p = audio_params("opus", &surround);
+        p.channels = Some(6);
+        let e = sample_entry_for(&p).unwrap();
+        assert_eq!(&e.body[36 + 10..], &[1, 4, 2, 0, 4, 1, 2, 3, 5]);
+        assert_eq!(opus_head_from_dops(&e.body[36..]).unwrap(), surround);
+
+        // Extradata without the magic, or with the magic in front of a
+        // version-0 body, is the box body already.
         let e2 = sample_entry_for(&audio_params("opus", &dops)).unwrap();
         assert_eq!(&e2.body[36..], &dops);
+        let mut legacy = b"OpusHead".to_vec();
+        legacy.extend_from_slice(&dops);
+        let e3 = sample_entry_for(&audio_params("opus", &legacy)).unwrap();
+        assert_eq!(&e3.body[36..], &dops);
 
         // Too-short config is rejected.
         assert!(sample_entry_for(&audio_params("opus", b"OpusHead\x01")).is_err());

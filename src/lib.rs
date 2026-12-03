@@ -34,11 +34,13 @@ mod sample_entries;
 pub mod sample_group_entries;
 pub mod sample_groups;
 pub mod styp;
+mod timing;
 
 pub use options::{
     BrandPreset, ChunkPolicy, FragmentCadence, FragmentedOptions, MP4_EPOCH_OFFSET_SECS,
-    Mp4MuxerOptions, TrackEditList, TrackHeaderTimestamps, TrackProtection, TrackSampleGroups,
-    mp4_secs_from_system_time, mp4_secs_from_unix_secs, unix_secs_from_mp4_secs,
+    Mp4MuxerOptions, TrackEditList, TrackGapless, TrackHeaderTimestamps, TrackProtection,
+    TrackSampleGroups, TrackTimescale, mp4_secs_from_system_time, mp4_secs_from_unix_secs,
+    unix_secs_from_mp4_secs,
 };
 // The header-timestamp pair is written through `Mp4MuxerOptions` and
 // read back off `Mp4Demuxer`, so it belongs at the root alongside the
@@ -86,7 +88,7 @@ pub fn register_containers(reg: &mut ContainerRegistry) {
 /// uniform `register(&mut RuntimeContext)` entry point every sibling
 /// crate exposes.
 ///
-/// Also wired into [`oxideav_meta::register_all`] via the
+/// Also wired into `oxideav_meta::register_all` via the
 /// [`oxideav_core::register!`] macro below.
 pub fn register(ctx: &mut oxideav_core::RuntimeContext) {
     register_containers(&mut ctx.containers);

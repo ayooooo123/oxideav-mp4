@@ -1521,7 +1521,9 @@ fn edit_list_emitted_for_positive_start_pts() {
     let mt1 = i32::from_be_bytes([e1[4], e1[5], e1[6], e1[7]]);
     assert_eq!(mt1, -1, "leading entry is an empty edit");
     // 0.5 s at the movie timescale (1000) = 500 ticks.
-    assert_eq!(seg1, 500, "start delay in movie timescale");
+    // An audio track with an automatic edit list sets the movie
+    // timescale to its sample rate, so the edit is exact to the frame.
+    assert_eq!(seg1, 24_000, "start delay in the movie timescale");
     // Entry 2: normal edit at media_time 0.
     let e2 = &body[20..32];
     let mt2 = i32::from_be_bytes([e2[4], e2[5], e2[6], e2[7]]);
@@ -1688,16 +1690,14 @@ fn video_codecs_roundtrip_extradata() {
 
 #[test]
 fn audio_codecs_roundtrip_extradata() {
-    // Opus: the Ogg OpusHead (little-endian) on both sides of the trip; the
-    // file holds it as a big-endian dOps.
+    // Opus: extradata is the RFC 7845 §5.1 identification header on
+    // both sides of the trip (the muxer rewrites it into the `dOps`
+    // layout, the demuxer back).
     let mut opus_head = b"OpusHead".to_vec();
     opus_head.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0]);
     let (params, _) = remux(&audio_stream("opus", &opus_head));
     assert_eq!(params.codec_id, CodecId::new("opus"));
-    assert_eq!(
-        params.extradata, opus_head,
-        "OpusHead survives the dOps round trip"
-    );
+    assert_eq!(params.extradata, opus_head, "identification header");
 
     // ALAC: the magic cookie survives (demux strips the FullBox word the
     // muxer adds).

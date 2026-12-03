@@ -33,10 +33,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 use oxideav_core::{Error, Muxer, Packet, Result, StreamInfo, WriteSeek};
 
-use crate::muxer::{
-    TrackState, build_mdia, build_mvhd, build_tkhd, default_samples_per_chunk, rescale_to_media_ts,
-    wrap_box,
-};
+use crate::muxer::{TrackState, build_mvhd, build_tkhd, default_samples_per_chunk, wrap_box};
 use crate::options::{BrandPreset, FragmentCadence, FragmentedOptions, Mp4MuxerOptions};
 use crate::sample_entries::sample_entry_for;
 
@@ -77,6 +74,11 @@ struct PendingSample {
     duration: u32,
     flags: u32,
     composition_time_offset: i32,
+    /// Decode time on the media timeline, in ticks.
+    dts: i64,
+    /// The packet stated its duration; without one `duration` is a
+    /// guess until the next packet's decode time is known.
+    stated: bool,
 }
 
 /// Per-track running state for the fragmented muxer.
@@ -118,9 +120,17 @@ struct FragTrackState {
     trex_locked: bool,
     /// Samples queued for the next fragment.
     pending: Vec<PendingSample>,
-    /// Cumulative media-timescale ticks across emitted fragments for
-    /// `tfdt.base_media_decode_time` of the *next* fragment.
+    /// Where the emitted fragments end on the media timeline: the
+    /// `tfdt.base_media_decode_time` of the next fragment when it has
+    /// no samples of its own to state it (see [`Self::bmdt`]).
     next_bmdt: u64,
+    /// How far the samples sit on the media timeline past where their
+    /// own timestamps put them: empty time inserted
+    /// (`insert_empty_time`) that the packets' timestamps do not
+    /// already account for.
+    inserted: u64,
+    /// Empty time was inserted and no sample has followed it yet.
+    after_gap: bool,
     /// Number of packets seen so far (across all fragments) — used for the
     /// `EveryNPackets` cadence policy.
     packets_total: u64,
@@ -129,7 +139,21 @@ struct FragTrackState {
     /// sync sample. All `*_number` fields are 1-based per ISO/IEC 14496-12
     /// §8.8.11.
     tfra_entries: Vec<TfraEmitEntry>,
+    /// File offset of the space reserved in this track's `trak` for the
+    /// automatic edit list, until it has been decided.
+    edit_slot: Option<u64>,
+    /// The smallest PTS (in media ticks) seen before the edit list was
+    /// decided.
+    edit_min_pts: Option<i64>,
+    /// `media_time` of the automatic edit list once decided: media
+    /// before it is not presented.
+    edit_media_time: i64,
 }
+
+/// Bytes reserved in a `trak` of the init segment for the automatic
+/// edit list: an `edts` holding a version-1 `elst` of two entries.
+/// Written as a `free` box, which stays when no edit is needed.
+const EDIT_SLOT_LEN: usize = 8 + 8 + 4 + 4 + 2 * 20;
 
 /// One row of an emitted `tfra` table — recorded per fragment as the
 /// muxer walks tracks, used at `write_trailer` to build the mfra.
@@ -160,9 +184,89 @@ impl FragTrackState {
             trex_locked: false,
             pending: Vec::new(),
             next_bmdt: 0,
+            inserted: 0,
+            after_gap: false,
             packets_total: 0,
             tfra_entries: Vec::new(),
+            edit_slot: None,
+            edit_min_pts: None,
+            edit_media_time: 0,
         }
+    }
+
+    /// First and last instants the queued samples present, as
+    /// composition times on the media timeline; samples the edit list
+    /// omits (decode pre-roll ahead of the first presented time) do
+    /// not count unless there are no others.
+    fn presented_span(&self) -> (u64, u64) {
+        let skip = self.edit_media_time;
+        let mut decode = self.bmdt() as i64;
+        let (mut first, mut last) = (i64::MAX, i64::MIN);
+        let (mut any_first, mut any_last) = (i64::MAX, i64::MIN);
+        for s in &self.pending {
+            let cts = decode + i64::from(s.composition_time_offset);
+            let end = cts + i64::from(s.duration);
+            (any_first, any_last) = (any_first.min(cts), any_last.max(end));
+            if end > skip {
+                (first, last) = (first.min(cts.max(skip)), last.max(end));
+            }
+            decode += i64::from(s.duration);
+        }
+        if first == i64::MAX {
+            (first, last) = (any_first, any_last);
+        }
+        if first == i64::MAX {
+            let at = self.bmdt();
+            return (at, at);
+        }
+        (first.max(0) as u64, last.max(0) as u64)
+    }
+
+    /// `tfdt.base_media_decode_time` (§8.8.12) of the fragment being
+    /// queued: the decode time of its first sample, counted from the
+    /// track's first sample. Where that is later than the end of the
+    /// fragment before, the last sample there lasts until it
+    /// (§8.8.12.1).
+    fn bmdt(&self) -> u64 {
+        match (self.pending.first(), self.base.clock.origin()) {
+            (Some(first), Some(origin)) => (first.dts - origin).max(0) as u64 + self.inserted,
+            _ => self.next_bmdt,
+        }
+    }
+
+    /// The bytes that replace the reserved slot: the edit list that
+    /// puts this track's samples back at the times their packets
+    /// carried (see `muxer::build_edts`), open-ended (§8.6.6.1: a zero
+    /// `segment_duration` in the initial movie of a fragmented file
+    /// means "from `media_time` onwards"). `None` when the mapping is
+    /// the identity.
+    fn edit_slot_bytes(&self, movie_timescale: u32) -> Option<Vec<u8>> {
+        let origin = self.base.clock.origin()?;
+        let start = self.edit_min_pts.unwrap_or(origin).max(0);
+        let media_time = start.checked_sub(origin)?.max(0);
+        let delay =
+            crate::timing::rescale_round(start as u64, self.base.media_time_scale, movie_timescale);
+        if delay == 0 && media_time == 0 {
+            return None;
+        }
+        let rate: u32 = 0x0001_0000;
+        let mut elst = vec![1, 0, 0, 0];
+        elst.extend_from_slice(&(if delay > 0 { 2u32 } else { 1 }).to_be_bytes());
+        if delay > 0 {
+            elst.extend_from_slice(&delay.to_be_bytes());
+            elst.extend_from_slice(&(-1i64).to_be_bytes());
+            elst.extend_from_slice(&rate.to_be_bytes());
+        }
+        elst.extend_from_slice(&0u64.to_be_bytes());
+        elst.extend_from_slice(&media_time.to_be_bytes());
+        elst.extend_from_slice(&rate.to_be_bytes());
+        let mut out = wrap_box(b"edts", &wrap_box(b"elst", &elst));
+        // A one-entry list leaves room for exactly one more entry: keep
+        // it as a `free` box.
+        if out.len() < EDIT_SLOT_LEN {
+            out.extend_from_slice(&wrap_box(b"free", &vec![0; EDIT_SLOT_LEN - out.len() - 8]));
+        }
+        Some(out)
     }
 
     /// Lock in the trex defaults from the first packet seen on this track.
@@ -208,12 +312,12 @@ pub(crate) fn open_fragmented(
 }
 
 /// Build a [`FragmentedMuxer`] directly — same construction as
-/// [`open_fragmented`] but returns the concrete type so callers can
+/// `open_fragmented` but returns the concrete type so callers can
 /// reach the inherent methods (notably
 /// [`FragmentedMuxer::write_fragmented_segment_with_styp`]) that aren't
 /// part of the [`Muxer`] trait.
 ///
-/// The `Box<dyn Muxer>` form returned by [`open_fragmented`] is what the
+/// The `Box<dyn Muxer>` form returned by `open_fragmented` is what the
 /// registry uses; this typed form is for callers driving CMAF / DASH
 /// segment emission themselves.
 pub fn open_fragmented_typed(
@@ -226,6 +330,8 @@ pub fn open_fragmented_typed(
         return Err(Error::invalid("mp4 muxer: need at least one stream"));
     }
     options.validate_track_header_timestamps(streams.len())?;
+    options.validate_track_gapless(streams)?;
+    options.validate_track_timescales(streams.len())?;
     let mut tracks = Vec::with_capacity(streams.len());
     for (i, s) in streams.iter().enumerate() {
         // AAC without extradata: the init segment is written before any
@@ -255,7 +361,8 @@ pub fn open_fragmented_typed(
                 prot.tenc.clone(),
             )?);
         }
-        let mut base = TrackState::new(s.clone(), entry);
+        let chosen = crate::timing::chosen_timescale(s, options.timescale_for(i))?;
+        let mut base = TrackState::with_timescale(s.clone(), entry, chosen);
         // For fragmented mode every fragment is its own chunk, so the
         // chunking-target field is irrelevant — we only carry it to keep
         // TrackState happy.
@@ -295,6 +402,7 @@ pub fn open_fragmented_typed(
         pending_moof_pssh: Vec::new(),
         pending_emsg: Vec::new(),
         mehd_patch_pos: None,
+        gapless_patches: Vec::new(),
     })
 }
 
@@ -346,6 +454,9 @@ pub struct FragmentedMuxer {
     /// sealed §8.8.2.3 duration in place. `None` when no `mehd` was
     /// requested.
     mehd_patch_pos: Option<u64>,
+    /// Gapless fields of the init segment to fill in at `write_trailer`,
+    /// once the tracks' lengths are known.
+    gapless_patches: Vec<GaplessPatch>,
 }
 
 impl Muxer for FragmentedMuxer {
@@ -369,19 +480,28 @@ impl Muxer for FragmentedMuxer {
         // tables). trex defaults are zero until the first packet locks
         // them; this is legal — the per-sample fields in `trun` then
         // override the zeroes.
-        let (moov, mehd_off) = build_init_moov(
+        let (moov, mehd_off, gapless_patches, edit_slots) = build_init_moov(
             &self.tracks,
-            &self.options.track_edit_lists,
+            &self.options,
             &self.frag_options.levels,
             &self.frag_options.treps,
-            &self.options.pssh,
             self.frag_options.write_mehd,
-            self.options.resolve_movie_timestamps(),
         )?;
+        for (t, slot) in self.tracks.iter_mut().zip(edit_slots) {
+            t.edit_slot = slot.map(|o| ftyp.len() as u64 + o as u64);
+        }
         // §8.8.2 — remember where the reserved mehd fragment_duration
         // bytes landed in the file (ftyp precedes the moov) so
         // write_trailer can seal the overall presentation duration.
         self.mehd_patch_pos = mehd_off.map(|o| ftyp.len() as u64 + o as u64);
+        // Likewise the gapless placeholders (moov-relative → absolute).
+        self.gapless_patches = gapless_patches
+            .into_iter()
+            .map(|mut p| {
+                p.shift(ftyp.len() as u64);
+                p
+            })
+            .collect();
         self.output.write_all(&moov)?;
 
         self.header_written = true;
@@ -425,6 +545,7 @@ impl Muxer for FragmentedMuxer {
         // sample duration); rescale media → movie (1000, matching the
         // init mvhd) with u128 intermediates and ceiling division so a
         // sub-tick remainder never truncates the presentation.
+        let movie_timescale = self.movie_timescale();
         if let Some(pos) = self.mehd_patch_pos {
             let mut fragment_duration: u64 = 0;
             for t in &self.tracks {
@@ -432,7 +553,7 @@ impl Muxer for FragmentedMuxer {
                 if ts == 0 {
                     continue;
                 }
-                let scaled = ((t.next_bmdt as u128) * 1000).div_ceil(ts);
+                let scaled = ((t.next_bmdt as u128) * movie_timescale as u128).div_ceil(ts);
                 fragment_duration = fragment_duration.max(scaled.min(u64::MAX as u128) as u64);
             }
             let end = self.output.stream_position()?;
@@ -440,13 +561,116 @@ impl Muxer for FragmentedMuxer {
             self.output.write_all(&fragment_duration.to_be_bytes())?;
             self.output.seek(std::io::SeekFrom::Start(end))?;
         }
+        // Gapless timing left open in the init segment (no valid length
+        // was stated): the tracks are finished, so bound the edit and
+        // fill in the metadata item.
+        let patches = std::mem::take(&mut self.gapless_patches);
+        for patch in &patches {
+            self.apply_gapless_patch(patch)?;
+        }
         self.output.flush()?;
         self.trailer_written = true;
         Ok(())
     }
 }
 
+/// Where the init segment holds a track's gapless placeholders
+/// (absolute file offsets once shifted past `ftyp`).
+#[derive(Clone, Copy, Debug)]
+struct GaplessPatch {
+    /// Index into the muxer's tracks.
+    track: usize,
+    /// The `elst` entry's `segment_duration` and whether the box is
+    /// version 1 (64-bit field).
+    elst_segment_duration: Option<(u64, bool)>,
+    /// The `iTunSMPB` value string.
+    item_value: Option<u64>,
+}
+
+impl GaplessPatch {
+    fn shift(&mut self, by: u64) {
+        if let Some((pos, _)) = self.elst_segment_duration.as_mut() {
+            *pos += by;
+        }
+        if let Some(pos) = self.item_value.as_mut() {
+            *pos += by;
+        }
+    }
+}
+
 impl FragmentedMuxer {
+    /// Write the automatic edit list of every track whose first
+    /// samples are queued.
+    fn settle_edit_lists(&mut self) -> Result<()> {
+        let movie_timescale = self.movie_timescale();
+        let mut end = None;
+        for t in &mut self.tracks {
+            if t.pending.is_empty() {
+                continue;
+            }
+            let Some(slot) = t.edit_slot.take() else {
+                continue;
+            };
+            if let Some(origin) = t.base.clock.origin() {
+                let start = t.edit_min_pts.unwrap_or(origin).max(0);
+                t.edit_media_time = start.saturating_sub(origin).max(0);
+            }
+            if let Some(bytes) = t.edit_slot_bytes(movie_timescale) {
+                if end.is_none() {
+                    end = Some(self.output.stream_position()?);
+                }
+                self.output.seek(SeekFrom::Start(slot))?;
+                self.output.write_all(&bytes)?;
+            }
+        }
+        if let Some(end) = end {
+            self.output.seek(SeekFrom::Start(end))?;
+        }
+        Ok(())
+    }
+
+    /// The `mvhd` timescale of this movie (see
+    /// `Mp4MuxerOptions::movie_timescale`).
+    fn movie_timescale(&self) -> u32 {
+        movie_timescale_for(&self.options, &self.tracks)
+    }
+
+    /// Fill in one track's gapless placeholders from its finished
+    /// length: the valid length is what remains after priming and
+    /// padding. A 32-bit `segment_duration` the value does not fit is
+    /// left at zero (open-ended, §8.6.6.1 — still a correct edit).
+    fn apply_gapless_patch(&mut self, patch: &GaplessPatch) -> Result<()> {
+        let Some(g) = self.options.gapless_for(patch.track) else {
+            return Ok(());
+        };
+        let t = &self.tracks[patch.track];
+        let scale = t.base.media_time_scale;
+        let rate = t.base.stream.params.sample_rate;
+        let plan = crate::muxer::GaplessPlan::resolve(g, Some(t.next_bmdt))?;
+        let end = self.output.stream_position()?;
+        if let Some((pos, v1)) = patch.elst_segment_duration {
+            let entries = plan.edit_list(scale, self.movie_timescale());
+            let duration = entries[0].segment_duration;
+            let bytes: Option<Vec<u8>> = if v1 {
+                Some(duration.to_be_bytes().to_vec())
+            } else {
+                u32::try_from(duration)
+                    .ok()
+                    .map(|d| d.to_be_bytes().to_vec())
+            };
+            if let Some(bytes) = bytes {
+                self.output.seek(SeekFrom::Start(pos))?;
+                self.output.write_all(&bytes)?;
+            }
+        }
+        if let (Some(pos), Some(value)) = (patch.item_value, plan.itunsmpb_value(scale, rate)?) {
+            self.output.seek(SeekFrom::Start(pos))?;
+            self.output.write_all(value.as_bytes())?;
+        }
+        self.output.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+
     /// Write one **protected** sample: the packet's (already-encrypted)
     /// payload plus its ISO/IEC 23001-7 §7.1 sample auxiliary
     /// information — the per-sample `InitializationVector` and optional
@@ -664,30 +888,22 @@ impl FragmentedMuxer {
             }
         }
 
-        // Convert pts/duration to the media timescale.
-        let media_ts = self.tracks[idx].base.media_time_scale;
-        let dur = if let Some(d) = packet.duration {
-            let v = rescale_to_media_ts(d, packet.time_base, media_ts);
-            if v > 0 { v as u32 } else { 1 }
-        } else if let (Some(prev), Some(cur)) = (
-            self.tracks[idx].base.prev_pts_in_ts,
-            packet
-                .pts
-                .map(|v| rescale_to_media_ts(v, packet.time_base, media_ts)),
-        ) {
-            ((cur - prev).max(0) as u32).max(1)
-        } else {
-            1
-        };
-
-        // Composition-time offset = pts - dts (in media timescale). When
-        // either is missing, default to 0.
-        let cts_off = match (packet.pts, packet.dts) {
-            (Some(p), Some(d)) => {
-                let pp = rescale_to_media_ts(p, packet.time_base, media_ts);
-                let dd = rescale_to_media_ts(d, packet.time_base, media_ts);
-                (pp - dd) as i32
-            }
+        // Place the packet on the track's decode timeline. The sample
+        // before it lasts until this one's decode time: when it is
+        // still queued its duration is corrected, when it went out with
+        // the fragment before, this fragment's `tfdt` states where the
+        // new one starts (§8.8.12.1).
+        let at = self.tracks[idx].base.clock.push(packet)?;
+        if let (Some(delta), Some(prev)) = (at.prev_delta, self.tracks[idx].pending.last_mut()) {
+            prev.duration = delta;
+        }
+        let dur = at.provisional;
+        // Composition-time offset (§8.8.8): presentation time minus the
+        // decode time the fragment gives the sample.
+        let cts_off = match at.pts {
+            Some(p) if at.reorderable => i32::try_from(p - at.dts).map_err(|_| {
+                Error::invalid("mp4 muxer: composition offset outside the 32-bit range")
+            })?,
             _ => 0,
         };
 
@@ -712,7 +928,17 @@ impl FragmentedMuxer {
             duration: dur,
             flags,
             composition_time_offset: cts_off,
+            dts: at.dts,
+            stated: at.stated,
         });
+        // The first sample after inserted empty time starts no earlier
+        // than the end of the gap: packets whose timestamps skip the
+        // gap themselves are already there, packets that carry on as if
+        // nothing happened are moved.
+        if std::mem::take(&mut track.after_gap) {
+            let natural = track.bmdt();
+            track.inserted += track.next_bmdt.saturating_sub(natural);
+        }
         if let Some(entry) = senc {
             track.pending_senc.push(entry);
             // pending_seig stays parallel to pending_senc: every
@@ -721,23 +947,11 @@ impl FragmentedMuxer {
             track.pending_seig.push(seig);
         }
 
-        // Update bookkeeping for delta computation on subsequent packets.
-        let pts_in_ts = packet
-            .pts
-            .map(|v| rescale_to_media_ts(v, packet.time_base, media_ts));
-        if let Some(p) = pts_in_ts {
-            if track.base.first_pts_in_ts.is_none() {
-                track.base.first_pts_in_ts = Some(p);
-            }
-            track.base.prev_pts_in_ts = Some(p);
-        } else {
-            let base = track.base.prev_pts_in_ts.unwrap_or(0);
-            track.base.prev_pts_in_ts = Some(base + dur as i64);
-            if track.base.first_pts_in_ts.is_none() {
-                track.base.first_pts_in_ts = Some(0);
-            }
+        if track.edit_slot.is_some()
+            && let Some(p) = at.pts
+        {
+            track.edit_min_pts = Some(track.edit_min_pts.map_or(p, |m| m.min(p)));
         }
-        track.base.cumulative_duration += dur as u64;
         track.packets_total += 1;
 
         // Maybe emit a fragment now.
@@ -767,13 +981,8 @@ impl FragmentedMuxer {
     /// zero-length list. See [`crate::styp::build_styp`] for the
     /// stateless byte-builder this method threads through.
     ///
-    /// Errors only when [`Self::has_random_access_indexes_enabled`] is
-    /// false **and** the configured `frag_options.styp` is also `None`
-    /// **and** the writer hasn't been told to emit a styp — i.e. when
-    /// emitting a styp would still leave the segment without one of the
-    /// surrounding boxes the override implies. Today the method never
-    /// errors: it merely records the override and the next flush emits
-    /// the styp unconditionally.
+    /// The method never errors: it records the override and the next
+    /// flush emits the styp unconditionally.
     pub fn write_fragmented_segment_with_styp(
         &mut self,
         major_brand: [u8; 4],
@@ -948,13 +1157,15 @@ impl FragmentedMuxer {
                 self.tracks.len()
             )));
         }
-        if !self.options.track_edit_lists.is_empty() {
+        if !self.options.track_edit_lists.is_empty()
+            || self.options.track_gapless.iter().any(|g| g.write_edit_list)
+        {
             // §8.8.7.1: "It is an error to make a presentation that has
             // both edit lists in the Movie Box, and empty-duration
             // fragments."
             return Err(Error::invalid(
                 "mp4 muxer: §8.8.7.1 forbids combining empty-duration fragments \
-                 with edit lists in the Movie Box (track_edit_lists is set)",
+                 with edit lists in the Movie Box (track_edit_lists / track_gapless is set)",
             ));
         }
         if duration == 0 {
@@ -987,6 +1198,7 @@ impl FragmentedMuxer {
         let moof = wrap_box(b"moof", &moof_body);
         self.output.write_all(&moof)?;
         self.tracks[stream_index].next_bmdt += duration as u64;
+        self.tracks[stream_index].after_gap = true;
         Ok(())
     }
 
@@ -1053,8 +1265,8 @@ impl FragmentedMuxer {
     /// Calling it with no pending samples is a no-op.
     ///
     /// The init segment must already have been written with
-    /// [`Muxer::write_header`](oxideav_core::Muxer::write_header). Call
-    /// [`Muxer::write_trailer`](oxideav_core::Muxer::write_trailer) when the
+    /// [`Muxer::write_header`]. Call
+    /// [`Muxer::write_trailer`] when the
     /// stream is complete.
     pub fn flush_fragment(&mut self) -> Result<()> {
         self.flush_fragment_inner(false)
@@ -1100,13 +1312,27 @@ impl FragmentedMuxer {
                     } else {
                         None
                     };
-                // Roll back cumulative_duration so the next fragment
-                // re-accounts for this keyframe.
-                self.tracks[anchor].base.cumulative_duration = self.tracks[anchor]
-                    .base
-                    .cumulative_duration
-                    .saturating_sub(s.duration as u64);
                 detached.push((anchor, s, cenc));
+            }
+        }
+        // A trailing sample whose packet stated no duration lasts until
+        // the next packet of its track, which has not arrived: it waits
+        // for the next fragment rather than go out with a guess.
+        if detach_trailing_keyframe {
+            for (idx, t) in self.tracks.iter_mut().enumerate() {
+                if detached.iter().any(|(i, _, _)| *i == idx) {
+                    continue;
+                }
+                if let Some(s) = t.pending.pop_if(|last| !last.stated) {
+                    let cenc = if t.pending_senc.len() > t.pending.len() {
+                        let senc = t.pending_senc.pop().unwrap();
+                        let seig = t.pending_seig.pop().flatten();
+                        Some((senc, seig))
+                    } else {
+                        None
+                    };
+                    detached.push((idx, s, cenc));
+                }
             }
         }
 
@@ -1114,7 +1340,6 @@ impl FragmentedMuxer {
         if self.tracks.iter().all(|t| t.pending.is_empty()) {
             // Replay any detached samples into the next fragment.
             for (idx, s, cenc) in detached {
-                self.tracks[idx].base.cumulative_duration += s.duration as u64;
                 self.tracks[idx].pending.push(s);
                 if let Some((senc, seig)) = cenc {
                     self.tracks[idx].pending_senc.push(senc);
@@ -1123,6 +1348,10 @@ impl FragmentedMuxer {
             }
             return Ok(());
         }
+
+        // A track's first samples are about to be written: its edit
+        // list is decided now, into the space the init segment holds.
+        self.settle_edit_lists()?;
 
         self.sequence_number += 1;
         let seq = self.sequence_number;
@@ -1189,16 +1418,16 @@ impl FragmentedMuxer {
                 .iter()
                 .position(|t| !t.pending.is_empty())
                 .unwrap_or(0);
-            let ept = self.tracks[anchor_idx].next_bmdt;
+            // §8.16.3.3: the earliest presentation time of the content
+            // not omitted by an edit list — composition times on the
+            // media timeline — and how long the subsegment presents:
+            // to the end of its last-presented sample, which is where
+            // the next subsegment starts.
+            let (ept, end) = self.tracks[anchor_idx].presented_span();
             let timescale = self.tracks[anchor_idx].base.media_time_scale;
-            let frag_dur_anchor: u64 = self.tracks[anchor_idx]
-                .pending
-                .iter()
-                .map(|s| s.duration as u64)
-                .sum();
             // Per §8.16.3 subsegment_duration is u32; clamp very long
             // fragments (defensive — single fragments are typically <30 s).
-            let subseg_dur_u32 = frag_dur_anchor.min(u32::MAX as u64) as u32;
+            let subseg_dur_u32 = end.saturating_sub(ept).min(u32::MAX as u64) as u32;
             // starts_with_SAP iff the anchor track's first pending sample
             // is a sync sample (SAP type 1 = closed-GOP IDR).
             let starts_sap = self.tracks[anchor_idx]
@@ -1308,12 +1537,16 @@ impl FragmentedMuxer {
             if t.pending.is_empty() {
                 continue;
             }
+            let start = t.bmdt();
             let mut dts_in_frag: u64 = 0;
             for (k, s) in t.pending.iter().enumerate() {
                 let is_sync = s.flags & SAMPLE_IS_NON_SYNC == 0;
                 if is_sync {
+                    // §8.8.10.3: the presentation time of the sync
+                    // sample, in the media timescale.
+                    let cts = (start + dts_in_frag) as i64 + i64::from(s.composition_time_offset);
                     t.tfra_entries.push(TfraEmitEntry {
-                        time: t.next_bmdt + dts_in_frag,
+                        time: cts.max(0) as u64,
                         moof_offset,
                         traf_number: 1,
                         trun_number: 1,
@@ -1327,14 +1560,15 @@ impl FragmentedMuxer {
         // Advance bmdt for next fragment + drain pending + replay
         // detached.
         for t in self.tracks.iter_mut() {
-            let frag_dur: u64 = t.pending.iter().map(|s| s.duration as u64).sum();
-            t.next_bmdt += frag_dur;
+            if !t.pending.is_empty() {
+                let frag_dur: u64 = t.pending.iter().map(|s| s.duration as u64).sum();
+                t.next_bmdt = t.bmdt() + frag_dur;
+            }
             t.pending.clear();
             t.pending_senc.clear();
             t.pending_seig.clear();
         }
         for (idx, s, cenc) in detached {
-            self.tracks[idx].base.cumulative_duration += s.duration as u64;
             self.tracks[idx].pending.push(s);
             if let Some((senc, seig)) = cenc {
                 self.tracks[idx].pending_senc.push(senc);
@@ -1407,17 +1641,65 @@ fn build_styp(brand: &BrandPreset) -> Vec<u8> {
     wrap_box(b"styp", &body)
 }
 
+fn movie_timescale_for(options: &Mp4MuxerOptions, tracks: &[FragTrackState]) -> u32 {
+    // The init segment is written before any packet: which tracks
+    // will need an edit list (encoder priming, a decode delay, a start
+    // delay) is not known yet. So whenever automatic edit lists are on,
+    // the movie timescale is one on which an edit of any track is
+    // exact — a multiple of every media timescale — or, when no 32-bit
+    // value is one, the first audio track's sample rate.
+    // A caller who supplies edit lists of their own (whose lengths are
+    // movie-timescale ticks) without stating the movie timescale keeps
+    // the plain rule: the first audio track's sample rate, else 1000.
+    let common = options
+        .track_edit_lists
+        .is_empty()
+        .then(|| crate::timing::common_timescale(tracks.iter().map(|t| t.base.media_time_scale)))
+        .flatten();
+    let first_audio = || {
+        tracks
+            .iter()
+            .find(|t| t.base.stream.params.media_type == oxideav_core::MediaType::Audio)
+            .map(|t| t.base.media_time_scale)
+    };
+    let exact_audio = options
+        .write_edit_list
+        .then(|| common.or_else(first_audio))
+        .flatten();
+    options.resolve_movie_timescale(
+        |i| tracks.get(i).map_or(0, |t| t.base.media_time_scale),
+        exact_audio,
+    )
+}
+
+/// The init segment's `moov`, the offset in it of the `mehd` duration,
+/// the gapless placeholders and, per track, the offset of the space
+/// reserved for its automatic edit list.
+type InitMoov = (
+    Vec<u8>,
+    Option<usize>,
+    Vec<GaplessPatch>,
+    Vec<Option<usize>>,
+);
+
 fn build_init_moov(
     tracks: &[FragTrackState],
-    track_edit_lists: &[crate::options::TrackEditList],
+    options: &Mp4MuxerOptions,
     levels: &[crate::demux::LevaEntry],
     treps: &[crate::demux::TrepRecord],
-    pssh: &[crate::cenc::PsshBox],
     write_mehd: bool,
-    movie_times: crate::demux::HeaderTimestamps,
-) -> Result<(Vec<u8>, Option<usize>)> {
-    // Movie timescale: pick 1000 (matches the non-fragmented path).
-    let movie_timescale: u32 = 1000;
+) -> Result<InitMoov> {
+    let track_edit_lists = &options.track_edit_lists;
+    let mut patches: Vec<GaplessPatch> = Vec::new();
+    // Per track: where (in the moov) the space for its automatic edit
+    // list is.
+    let mut edit_slots: Vec<Option<usize>> = Vec::with_capacity(tracks.len());
+    let pssh = &options.pssh;
+    let movie_times = options.resolve_movie_timestamps();
+    // Movie timescale: 1000 unless the caller chose another (matches
+    // the non-fragmented path).
+    let movie_timescale: u32 = movie_timescale_for(options, tracks);
+    let mut udta: Option<Vec<u8>> = None;
 
     let mut moov_body = Vec::new();
     moov_body.extend_from_slice(&build_mvhd(
@@ -1429,16 +1711,62 @@ fn build_init_moov(
     for t in tracks {
         // §8.6.6: explicit edit list for this track (stream index is
         // track_id - 1 — track IDs are assigned 1-based in open order).
-        let explicit_elst = track_edit_lists
+        let mut explicit_elst = track_edit_lists
             .iter()
             .find(|e| e.stream_index as u32 + 1 == t.track_id)
             .map(|e| e.entries.as_slice());
-        moov_body.extend_from_slice(&build_trak_init(
+        // Gapless timing: the init segment precedes every sample. With
+        // a stated valid length the edit is bounded and the metadata
+        // item written here and now; without one the edit is written
+        // open-ended and the item zeroed, and both are filled in at
+        // `write_trailer` from the finished track. The `roll`
+        // description names its entry as the default for all the
+        // fragment samples to come.
+        let gapless_elst: Vec<crate::demux::EditListEntry>;
+        let mut roll_sgpd = None;
+        let mut patch: Option<GaplessPatch> = None;
+        if let Some(g) = options.gapless_for(t.track_id as usize - 1) {
+            let scale = t.base.media_time_scale;
+            let plan = crate::muxer::GaplessPlan::resolve(g, None)?;
+            let deferred = g.valid.is_none();
+            if deferred {
+                patch = Some(GaplessPatch {
+                    track: t.track_id as usize - 1,
+                    elst_segment_duration: None,
+                    item_value: None,
+                });
+            }
+            if g.write_edit_list {
+                gapless_elst = plan.edit_list(scale, movie_timescale);
+                explicit_elst = Some(&gapless_elst);
+                roll_sgpd = plan.roll_group(g.roll_distance, None).map(|(sgpd, _)| sgpd);
+            }
+            if g.write_itunsmpb {
+                udta = plan.itunsmpb_udta(scale, t.base.stream.params.sample_rate, deferred)?;
+            }
+        }
+        let trak_at = 8 + moov_body.len();
+        let reserve = options.write_edit_list && explicit_elst.is_none();
+        let (trak, elst_at, slot_at) = build_trak_init(
             t.track_id,
             &t.base,
-            movie_timescale,
             explicit_elst,
-        )?);
+            roll_sgpd.as_ref(),
+            reserve,
+        )?;
+        edit_slots.push(slot_at.map(|o| trak_at + o));
+        if let (Some(p), Some(elst_at)) = (patch.as_mut(), elst_at)
+            && options
+                .gapless_for(p.track)
+                .is_some_and(|g| g.write_edit_list)
+        {
+            // elst: header (8), version + flags (4), entry_count (4),
+            // then the first entry's segment_duration.
+            let v1 = trak[elst_at + 8] == 1;
+            p.elst_segment_duration = Some(((trak_at + elst_at + 16) as u64, v1));
+        }
+        moov_body.extend_from_slice(&trak);
+        patches.extend(patch);
     }
     let mvex_off_in_body = moov_body.len();
     let (mvex, mehd_off_in_mvex) = build_mvex(tracks, levels, treps, write_mehd)?;
@@ -1448,20 +1776,44 @@ fn build_init_moov(
     for record in pssh {
         moov_body.extend_from_slice(&crate::cenc::build_pssh_box(record)?);
     }
+    if let Some(udta) = udta {
+        moov_body.extend_from_slice(&udta);
+        // The item value is the tail of the `udta`, which is the tail
+        // of the `moov`.
+        let value_at = 8 + moov_body.len() - crate::muxer::ITUNSMPB_VALUE_LEN;
+        for p in &mut patches {
+            if options
+                .gapless_for(p.track)
+                .is_some_and(|g| g.write_itunsmpb)
+            {
+                p.item_value = Some(value_at as u64);
+            }
+        }
+    }
     // Translate the mehd fragment_duration offset from mvex-relative
     // to moov-box-relative: 8 bytes of moov header + everything ahead
     // of the mvex within the moov body.
     let mehd_off_in_moov = mehd_off_in_mvex.map(|o| 8 + mvex_off_in_body + o);
-    Ok((wrap_box(b"moov", &moov_body), mehd_off_in_moov))
+    Ok((
+        wrap_box(b"moov", &moov_body),
+        mehd_off_in_moov,
+        patches,
+        edit_slots,
+    ))
 }
 
 fn build_trak_init(
     track_id: u32,
     t: &TrackState,
-    movie_timescale: u32,
     explicit_elst: Option<&[crate::demux::EditListEntry]>,
-) -> Result<Vec<u8>> {
+    sgpd: Option<&crate::sample_groups::SampleGroupDescription>,
+    reserve_edit_slot: bool,
+) -> Result<(Vec<u8>, Option<usize>, Option<usize>)> {
     let mut body = Vec::new();
+    // Offset of the `elst` box within the returned `trak`, if any, and
+    // of the space reserved for an automatic one.
+    let mut elst_at = None;
+    let mut slot_at = None;
     // Duration is unknown at init time — use 0 so players read tfhd/trun
     // for actual timing. Per §8.2.2 a zero duration means "indefinite".
     body.extend_from_slice(&build_tkhd(track_id, 0, &t.stream, t.tkhd_timestamps));
@@ -1470,13 +1822,25 @@ fn build_trak_init(
     // fragmented presentation ("from media_time onwards").
     if let Some(entries) = explicit_elst {
         let elst = crate::demux::build_elst_box(entries)?;
+        // trak header (8) + what precedes the edts + edts header (8).
+        elst_at = Some(8 + body.len() + 8);
         body.extend_from_slice(&wrap_box(b"edts", &elst));
+    } else if reserve_edit_slot {
+        // The first packet times are not known yet: hold the place of
+        // the edit list they may call for.
+        slot_at = Some(8 + body.len());
+        body.extend_from_slice(&wrap_box(b"free", &[0; EDIT_SLOT_LEN - 8]));
     }
     // mdia uses the same builder as the non-fragmented path; sample
     // tables will be empty (the moov has no samples).
-    body.extend_from_slice(&build_mdia(t)?);
-    let _ = movie_timescale;
-    Ok(wrap_box(b"trak", &body))
+    let sgpd: Vec<&crate::sample_groups::SampleGroupDescription> = sgpd.into_iter().collect();
+    body.extend_from_slice(&crate::muxer::build_mdia_with_sample_groups(
+        t,
+        &[],
+        &sgpd,
+        &[],
+    )?);
+    Ok((wrap_box(b"trak", &body), elst_at, slot_at))
 }
 
 /// `mvex` (§8.8.1) container holding `trex` per track + an optional
@@ -1681,7 +2045,7 @@ fn build_traf(t: &FragTrackState, trun_data_offset: i32) -> Result<TrafBuild> {
     let defaults = FragmentDefaults::for_track(t);
     let mut body = Vec::new();
     body.extend_from_slice(&build_tfhd(t, defaults));
-    body.extend_from_slice(&build_tfdt(t.next_bmdt));
+    body.extend_from_slice(&build_tfdt(t.bmdt()));
     let saio_patch = append_traf_cenc_boxes(t, &mut body)?;
     append_traf_seig_groups(t, &mut body)?;
     body.extend_from_slice(&build_trun(t, trun_data_offset, defaults));

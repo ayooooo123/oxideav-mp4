@@ -54,10 +54,68 @@
 //! empty.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 
-use super::{SampleRef, Track};
+use super::{SampleRef, Track, groups_pcm_frames, lazy};
 use oxideav_core::MediaType;
+
+/// Per-track encoder delay and end padding, evaluated per packet without
+/// storing extra fields on [`SampleRef`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TrackTrim {
+    pub(super) seek: SeekTrim,
+    /// Media timescale (`t.timescale`) in which skip/discard counts are expressed.
+    pub(super) sample_rate: u32,
+    /// `(media_dts, offset)` of the track's first packet, for `first_skip`.
+    first_sample: Option<(i64, u64)>,
+    first_skip: u32,
+    /// Per-packet discard rule (iTunSMPB remainder window or last-packet trim).
+    discard: Option<DiscardRule>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DiscardRule {
+    Window {
+        first: i64,
+        last: i64,
+        frame: i64,
+    },
+    Last {
+        media_dts: i64,
+        offset: u64,
+        discard: u32,
+    },
+}
+
+impl TrackTrim {
+    /// `(skip_samples, discard_padding)` for packet `s` of this track.
+    pub(super) fn trim_for(&self, s: &SampleRef, after_seek: bool) -> (u32, u32) {
+        let skip = if after_seek {
+            self.seek.skip_at(s.dts())
+        } else if self.first_sample == Some((s.media_dts, s.offset)) {
+            self.first_skip
+        } else {
+            0
+        };
+        let discard = match self.discard {
+            Some(DiscardRule::Window { first, last, frame }) => {
+                let length = frame.max(s.duration());
+                let end = s.pts().saturating_add(length);
+                if length > 0 && end >= first && s.pts() < last {
+                    clamp_u32((end - first).min(length))
+                } else {
+                    0
+                }
+            }
+            Some(DiscardRule::Last {
+                media_dts,
+                offset,
+                discard,
+            }) if (s.media_dts, s.offset) == (media_dts, offset) => discard,
+            _ => 0,
+        };
+        (skip, discard)
+    }
+}
 
 /// What a track needs for the skip a seek's landing packet carries.
 #[derive(Clone, Copy, Debug, Default)]
@@ -178,66 +236,84 @@ fn edits(t: &Track, movie_timescale: u32) -> Edits {
 /// The track's iTunSMPB `(priming, remainder, samples)`, when it has one.
 pub(super) type Smpb = Option<(i64, i64, i64)>;
 
-/// Trims the sample-table samples `range` of audio track `t` (in decode
-/// order, the track's only samples in `samples` there): drops the ones past
-/// the edit, stores each remaining sample's skip and padding, and returns
-/// what a seek needs. `fragmented`: the file has movie fragments.
-pub(super) fn sample_table(
+/// Whether a single non-empty edit on an audio track cuts off trailing
+/// sample-table packets (`Some(keep)` when fewer than all packets are kept).
+pub(super) fn sample_table_keep_limit(
     t: &Track,
-    codec: &str,
+    track_idx: u32,
     movie_timescale: u32,
-    smpb: Smpb,
-    fragmented: bool,
-    samples: &mut Vec<SampleRef>,
-    range: Range<usize>,
-) -> Option<SeekTrim> {
-    if t.media_type != MediaType::Audio || t.timescale == 0 || range.is_empty() {
+) -> Option<usize> {
+    if t.media_type != MediaType::Audio || t.timescale == 0 || t.stsz.len() == 0 {
         return None;
     }
     let edits = edits(t, movie_timescale);
-    // The media composition time of a sample: `delta_for_cts` gives every
-    // sample up to the end of the first segment the same shift.
-    let shift = edits.first.map_or(0, |(media_time, _)| {
-        t.elst_timeline.delta_for_cts(media_time).0
-    });
-    let cts = |s: &SampleRef| s.pts.saturating_sub(shift);
-    let track = &samples[range.clone()];
-    // FFmpeg's frame duration: the dts step to the next sample, and the
-    // edit's duration for the last one.
-    let step = |k: usize, last: i64| match track.get(k + 1) {
-        Some(next) => next.dts.saturating_sub(track[k].dts),
-        None => last,
-    };
-
-    let mut skip = 0i64;
-    let mut keep = track.len();
-    if let Some((media_time, duration)) = edits.first {
-        if codec != "vorbis" {
-            for (k, s) in track.iter().enumerate() {
-                let c = cts(s);
-                if c >= media_time {
-                    break;
-                }
-                let frame = step(k, duration);
-                if c.saturating_add(frame) > media_time {
-                    skip = skip.saturating_add(media_time - c);
-                    break;
-                }
-                skip = skip.saturating_add(frame);
-            }
-        }
-        if edits.count == 1 && duration > 0 {
-            let end = media_time.saturating_add(duration);
-            if let Some(k) =
-                (0..track.len()).find(|&k| cts(&track[k]).saturating_add(step(k, duration)) >= end)
-            {
-                keep = k + 1;
-            }
-        }
+    let (media_time, duration) = edits.first?;
+    if edits.count != 1 || duration <= 0 {
+        return None;
     }
-    samples.drain(range.start + keep..range.end);
-    let track = &mut samples[range.start..range.start + keep];
+    let end = media_time.saturating_add(duration);
+    if !groups_pcm_frames(t) && t.ctts.is_empty() {
+        let total = t.stsz.len() as u64;
+        let mut idx = 0u64;
+        let mut dts = 0i64;
+        for &(count, delta) in &t.stts {
+            let take = u64::from(count).min(total - idx);
+            if take == 0 {
+                break;
+            }
+            if delta == 0 {
+                if dts >= end {
+                    let keep = (idx + 1) as usize;
+                    return (keep < total as usize).then_some(keep);
+                }
+                idx += take;
+                continue;
+            }
+            let d = i128::from(delta);
+            let span_end = i128::from(dts) + i128::from(take) * d;
+            if span_end >= i128::from(end) {
+                let j = if dts >= end {
+                    0u64
+                } else {
+                    ((i128::from(end) - i128::from(dts) - 1) / d) as u64
+                };
+                let keep = (idx + j + 1) as usize;
+                return (keep < total as usize).then_some(keep);
+            }
+            dts = dts.saturating_add((take as i64).saturating_mul(i64::from(delta)));
+            idx += take;
+        }
+        return None;
+    }
+    let shift = t.elst_timeline.delta_for_span(media_time, 0).0;
+    let mut iter = lazy::TrackWalk::new(t, track_idx).peekable();
+    let mut k = 0usize;
+    let mut keep: Option<usize> = None;
+    while let Some(s) = iter.next() {
+        let c = s.pts().saturating_sub(shift);
+        let step = match iter.peek() {
+            Some(next) => next.dts().saturating_sub(s.dts()),
+            None => duration,
+        };
+        if keep.is_none() && c.saturating_add(step) >= end {
+            keep = Some(k + 1);
+        }
+        k += 1;
+    }
+    keep.filter(|&keep| keep < k)
+}
 
+/// Shared tail-discard and `TrackTrim` assembly for sample-table audio tracks.
+fn build_track_trim(
+    t: &Track,
+    codec: &str,
+    edits: &Edits,
+    smpb: Smpb,
+    fragmented: bool,
+    skip: i64,
+    first: SampleRef,
+    last: SampleRef,
+) -> TrackTrim {
     // st->duration: mdhd, then the stts total, then the edit list's length.
     let mut duration = t.duration.map(|d| {
         if d == u64::from(u32::MAX) || d == u64::MAX {
@@ -259,7 +335,7 @@ pub(super) fn sample_table(
     }
     let duration = duration.map(|d| i64::try_from(d).unwrap_or(i64::MAX));
 
-    // The samples FFmpeg discards: `(first, last, every packet)`.
+    let mut skip = skip;
     let mut initial_padding = skip;
     let mut window: Option<(i64, i64, bool)> = None;
     if let Some((priming, remainder, valid)) = smpb {
@@ -279,33 +355,173 @@ pub(super) fn sample_table(
     }
     if window.is_none()
         && !fragmented
-        && let (Some(total), Some(last)) = (duration, track.last())
+        && let Some(total) = duration
     {
-        let presented = if total < last.pts {
+        let presented = if total < last.pts() {
             0
         } else {
-            last.duration.min(total.saturating_sub(last.pts))
+            last.duration().min(total.saturating_sub(last.pts()))
         };
-        window = Some((last.pts.saturating_add(presented), total, false));
+        window = Some((last.pts().saturating_add(presented), total, false));
     }
-    if let Some((first, last, every)) = window.filter(|&(first, _, _)| first != 0) {
-        let frame = frame_size(t, codec);
-        let from = if every { 0 } else { track.len() - 1 };
-        for s in &mut track[from..] {
-            let length = frame.max(s.duration);
-            let end = s.pts.saturating_add(length);
-            if length > 0 && end >= first && s.pts < last {
-                s.trim_discard = clamp_u32((end - first).min(length));
+    let discard = window
+        .filter(|&(first_w, _, _)| first_w != 0)
+        .and_then(|(first_w, last_w, every)| {
+            let frame = frame_size(t, codec);
+            if every {
+                Some(DiscardRule::Window {
+                    first: first_w,
+                    last: last_w,
+                    frame,
+                })
+            } else {
+                let length = frame.max(last.duration());
+                let end = last.pts().saturating_add(length);
+                if length > 0 && end >= first_w && last.pts() < last_w {
+                    let trim_discard = clamp_u32((end - first_w).min(length));
+                    (trim_discard > 0).then_some(DiscardRule::Last {
+                        media_dts: last.media_dts,
+                        offset: last.offset,
+                        discard: trim_discard,
+                    })
+                } else {
+                    None
+                }
+            }
+        });
+    TrackTrim {
+        seek: SeekTrim {
+            initial_padding,
+            first_dts: first.dts(),
+        },
+        sample_rate: t.timescale,
+        first_sample: Some((first.media_dts, first.offset)),
+        first_skip: clamp_u32(skip),
+        discard,
+    }
+}
+
+/// Computes the per-track trim for an on-demand audio track without expanding
+/// its sample tables (called only when the edit does not drop trailing
+/// samples; see [`sample_table_keep_limit`]).
+pub(super) fn sample_table_lazy(
+    t: &Track,
+    track_idx: u32,
+    codec: &str,
+    movie_timescale: u32,
+    smpb: Smpb,
+) -> Option<TrackTrim> {
+    if t.media_type != MediaType::Audio || t.timescale == 0 || t.stsz.len() == 0 {
+        return None;
+    }
+    let edits = edits(t, movie_timescale);
+    let shift = edits.first.map_or(0, |(media_time, _)| {
+        t.elst_timeline.delta_for_span(media_time, 0).0
+    });
+    let mut walk = lazy::TrackWalk::new(t, track_idx).peekable();
+    let first = *walk.peek()?;
+    let mut skip = 0i64;
+    if let Some((media_time, duration)) = edits.first
+        && codec != "vorbis"
+    {
+        while let Some(s) = walk.next() {
+            let c = s.pts().saturating_sub(shift);
+            if c >= media_time {
+                break;
+            }
+            let frame = match walk.peek() {
+                Some(next) => next.dts().saturating_sub(s.dts()),
+                None => duration,
+            };
+            if c.saturating_add(frame) > media_time {
+                skip = skip.saturating_add(media_time - c);
+                break;
+            }
+            skip = skip.saturating_add(frame);
+        }
+    }
+    let last = lazy::last_sample(t, track_idx)?;
+    Some(build_track_trim(
+        t, codec, &edits, smpb, false, skip, first, last,
+    ))
+}
+
+/// Trims the sample-table samples of audio track `track_idx` in `samples`:
+/// drops any samples past a single non-empty edit and returns the track's
+/// [`TrackTrim`]. `fragmented`: the file has movie fragments.
+pub(super) fn sample_table(
+    t: &Track,
+    track_idx: u32,
+    codec: &str,
+    movie_timescale: u32,
+    smpb: Smpb,
+    fragmented: bool,
+    samples: &mut Vec<SampleRef>,
+) -> Option<TrackTrim> {
+    if t.media_type != MediaType::Audio || t.timescale == 0 {
+        return None;
+    }
+    let mut indices: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| (s.track_idx == track_idx).then_some(idx))
+        .collect();
+    if indices.is_empty() {
+        return None;
+    }
+    if !indices.is_sorted_by_key(|&idx| samples[idx].seq) {
+        indices.sort_by_key(|&idx| samples[idx].seq);
+    }
+    let edits = edits(t, movie_timescale);
+    // The media composition time of a sample: `delta_for_span` gives every
+    // sample up to the end of the first segment the same shift.
+    let shift = edits.first.map_or(0, |(media_time, _)| {
+        t.elst_timeline.delta_for_span(media_time, 0).0
+    });
+    let cts = |s: &SampleRef| s.pts().saturating_sub(shift);
+    // FFmpeg's frame duration: the dts step to the next sample, and the
+    // edit's duration for the last one.
+    let step = |k: usize, last: i64| match indices.get(k + 1) {
+        Some(&next) => samples[next].dts().saturating_sub(samples[indices[k]].dts()),
+        None => last,
+    };
+
+    let mut skip = 0i64;
+    let mut keep = indices.len();
+    if let Some((media_time, duration)) = edits.first {
+        if codec != "vorbis" {
+            for (k, &idx) in indices.iter().enumerate() {
+                let s = &samples[idx];
+                let c = cts(s);
+                if c >= media_time {
+                    break;
+                }
+                let frame = step(k, duration);
+                if c.saturating_add(frame) > media_time {
+                    skip = skip.saturating_add(media_time - c);
+                    break;
+                }
+                skip = skip.saturating_add(frame);
+            }
+        }
+        if edits.count == 1 && duration > 0 {
+            let end = media_time.saturating_add(duration);
+            if let Some(k) = (0..indices.len())
+                .find(|&k| cts(&samples[indices[k]]).saturating_add(step(k, duration)) >= end)
+            {
+                keep = k + 1;
             }
         }
     }
-    if let Some(first) = track.first_mut() {
-        first.trim_skip = clamp_u32(skip);
+    let first = samples[indices[0]];
+    let last = samples[indices[keep - 1]];
+    if keep < indices.len() {
+        let cutoff_seq = samples[indices[keep - 1]].seq;
+        samples.retain(|s| s.track_idx != track_idx || s.seq <= cutoff_seq);
     }
-    Some(SeekTrim {
-        initial_padding,
-        first_dts: track.first().map_or(0, |s| s.dts),
-    })
+    Some(build_track_trim(
+        t, codec, &edits, smpb, fragmented, skip, first, last,
+    ))
 }
 
 /// The skip of fragmented audio track `track_idx`, whose samples all come
@@ -316,8 +532,8 @@ pub(super) fn fragments(
     track_idx: u32,
     codec: &str,
     smpb: Smpb,
-    samples: &mut [SampleRef],
-) -> Option<SeekTrim> {
+    samples: &[SampleRef],
+) -> Option<TrackTrim> {
     if t.media_type != MediaType::Audio || t.timescale == 0 || codec != "aac" {
         return None;
     }
@@ -342,11 +558,16 @@ pub(super) fn fragments(
     {
         initial_padding = priming;
     }
-    let first = samples.iter_mut().find(|s| s.track_idx == track_idx)?;
-    first.trim_skip = clamp_u32(initial_padding);
-    Some(SeekTrim {
-        initial_padding,
-        first_dts: first.dts,
+    let first = *samples.iter().find(|s| s.track_idx == track_idx)?;
+    Some(TrackTrim {
+        seek: SeekTrim {
+            initial_padding,
+            first_dts: first.dts(),
+        },
+        sample_rate: t.timescale,
+        first_sample: Some((first.media_dts, first.offset)),
+        first_skip: clamp_u32(initial_padding),
+        discard: None,
     })
 }
 

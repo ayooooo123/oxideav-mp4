@@ -13,13 +13,13 @@ mod dvdclut;
 mod video_config;
 
 use std::collections::HashSet;
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom};
 
+use oxideav_core::{AttachedPicture, Chapter, Demuxer, PictureType, ReadSeek, Timestamp};
 use oxideav_core::{
     AudioTrim, CodecId, CodecParameters, CodecResolver, CodecTag, Error, MediaType, Packet,
     PacketMetadata, ProbeContext, Rational, Result, SampleFormat, StreamInfo, TimeBase,
 };
-use oxideav_core::{Demuxer, ReadSeek};
 
 use crate::boxes::*;
 use crate::cenc::{
@@ -41,7 +41,28 @@ pub fn open(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Box<
 /// fragment-local sample-group records a decrypting or indexing layer
 /// consumes). The `Box<dyn Demuxer>` form returned by [`open`] is what
 /// the registry uses.
-pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Mp4Demuxer> {
+pub fn open_typed(input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> Result<Mp4Demuxer> {
+    open_with(input, codecs, false)
+}
+
+/// [`open_typed`] with every sample table expanded into a record per
+/// sample at open, as a file with movie fragments or irregular tables
+/// always is. The packets, timestamps and seeks are the same either
+/// way; this entry exists so tests can hold the two against each
+/// other.
+#[doc(hidden)]
+pub fn open_typed_expanded(
+    input: Box<dyn ReadSeek>,
+    codecs: &dyn CodecResolver,
+) -> Result<Mp4Demuxer> {
+    open_with(input, codecs, true)
+}
+
+fn open_with(
+    mut input: Box<dyn ReadSeek>,
+    codecs: &dyn CodecResolver,
+    expand: bool,
+) -> Result<Mp4Demuxer> {
     // Walk top-level boxes looking for ftyp + moov. Continue past moov
     // to pick up any movie fragments (`moof`+`mdat` pairs) that a
     // fragmented / DASH / HLS / Smooth Streaming MP4 emits after the
@@ -94,7 +115,11 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
     // can anchor a v0 `presentation_time_delta` to the right
     // fragment's earliest presentation time.
     let mut emsgs: Vec<EmsgRecord> = Vec::new();
-    while let Some(hdr) = read_box_header(&mut *input)? {
+    // The walk reads through a window (see `TopLevelScan`): `input`
+    // is shadowed until the walk is over.
+    let mut scan = TopLevelScan::new(&mut *input);
+    let walk = &mut scan;
+    while let Some(hdr) = read_box_header(&mut *walk)? {
         match hdr.fourcc {
             FTYP => {
                 saw_ftyp = true;
@@ -104,7 +129,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
                 // `ftyp` is not buffered whole.
                 let mut brand = [0u8; 4];
                 let fits = hdr.payload_size().is_none_or(|p| p >= 4);
-                let got = fits && std::io::Read::read_exact(&mut *input, &mut brand).is_ok();
+                let got = fits && std::io::Read::read_exact(&mut *walk, &mut brand).is_ok();
                 if got && major_brand.is_none() {
                     major_brand = Some(brand);
                 }
@@ -112,11 +137,11 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
                     Some(p) => {
                         let rest = p - if got { 4 } else { 0 };
                         if rest > 0 {
-                            input.seek(SeekFrom::Current(rest as i64))?;
+                            walk.seek(SeekFrom::Current(rest as i64))?;
                         }
                     }
                     None => {
-                        input.seek(SeekFrom::End(0))?;
+                        walk.seek(SeekFrom::End(0))?;
                     }
                 }
             }
@@ -127,7 +152,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // accessor and surfaced as flat `pdin` / `pdin_<n>`
             // metadata keys below.
             PDIN => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if pdin.is_none() {
                     pdin = Some(parse_pdin(&body)?);
                 }
@@ -137,29 +162,29 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // parseable instance wins; a malformed one is dropped
             // (informational) rather than aborting the open.
             PNOT => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if pnot.is_none() {
                     pnot = parse_pnot(&body);
                 }
             }
             MOOV => {
-                moov = Some(read_box_body(&mut *input, &hdr)?);
+                moov = Some(read_box_body(&mut *walk, &hdr)?);
             }
             // §8.16 — `styp` SegmentTypeBox (CMAF / DASH segment marker).
             // Same shape as ftyp; we just skip its payload.
-            STYP => skip_box_body(&mut *input, &hdr)?,
+            STYP => skip_box_body(&mut *walk, &hdr)?,
             // §8.16.3 — `sidx` SegmentIndexBox. Sample-precision seek
             // index for adaptive-bitrate streams. Capture the absolute
             // file offset of the sidx itself — sidx-internal references
             // are relative to "the first byte after this box" (per
             // spec), so we need that anchor to resolve them.
             SIDX => {
-                let body_start = input.stream_position()?;
+                let body_start = walk.stream_position()?;
                 let sidx_end_offset = body_start
                     + hdr
                         .payload_size()
                         .ok_or_else(|| Error::invalid("MP4: open-ended sidx"))?;
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if let Some(r) = parse_sidx(&body, sidx_end_offset)? {
                     sidxes.push(r);
                 }
@@ -172,7 +197,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // so — like `leva` — a malformed instance is dropped rather
             // than aborting the open.
             SSIX => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if let Ok(r) = parse_ssix(&body) {
                     ssixes.push(r);
                 }
@@ -187,9 +212,11 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
                     .ok_or_else(|| Error::invalid("MP4: open-ended moof"))?;
                 // Position after read_box_header is the body start; the
                 // moof box itself starts header_len bytes earlier.
-                let body_start = input.stream_position()?;
+                let body_start = walk.stream_position()?;
                 let moof_start = body_start - hdr.header_len;
-                let body = read_bytes_vec(&mut *input, payload_size as usize)?;
+                let body = read_bytes_vec(&mut *walk, payload_size as usize)?;
+                // The next fragment is probably about this size.
+                walk.expect(hdr.header_len.saturating_add(payload_size));
                 moofs.push(MoofRecord { moof_start, body });
             }
             // §8.8.10 — `mfra` MovieFragmentRandomAccessBox. Container
@@ -197,7 +224,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // size-of-mfra `mfro` trailer. Parsed for the byte-range
             // seek-table consumed by `seek_to`.
             MFRA => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 mfra_actual_size = Some(hdr.header_len + body.len() as u64);
                 parse_mfra(&body, &mut tfras, &mut mfro_size)?;
             }
@@ -208,7 +235,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // layer), so — mirroring `ssix` / `leva` — a malformed
             // instance is dropped rather than aborting the open.
             EMSG => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if let Ok(e) = parse_emsg_box(&body) {
                     emsgs.push(EmsgRecord {
                         next_moof_index: moofs.len(),
@@ -223,7 +250,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // file order. We collect them all; callers walk the
             // returned list / metadata channel.
             PRFT => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if let Some(r) = parse_prft(&body)? {
                     prfts.push(r);
                 }
@@ -233,7 +260,7 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // iref) the first time one is seen; subsequent copies (a
             // malformed file with two file-level meta boxes) are skipped.
             META => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if meta_items.is_empty() && meta_items.handler_type == [0; 4] {
                     meta_items = parse_meta_items(&body);
                 }
@@ -242,14 +269,15 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             // Parse the first instance's additional `meta` boxes + `mere`
             // relations; subsequent copies are skipped.
             MECO => {
-                let body = read_box_body(&mut *input, &hdr)?;
+                let body = read_box_body(&mut *walk, &hdr)?;
                 if meco.is_empty() {
                     meco = parse_meco_box(&body);
                 }
             }
-            _ => skip_box_body(&mut *input, &hdr)?,
+            _ => skip_box_body(&mut *walk, &hdr)?,
         }
     }
+    drop(scan);
     if !saw_ftyp {
         return Err(Error::invalid("MP4: missing ftyp box"));
     }
@@ -275,7 +303,6 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
         t.elst_timeline = build_elst_timeline(&t.elst, movie_timescale, t.timescale);
         fix_legacy_pcm_sample_sizes(t);
     }
-    let parsed = parsed;
     // Big-endian PCM tracks are delivered little-endian (the PCM
     // codecs are little-endian): bytes per sample to reverse, per
     // stream.
@@ -287,29 +314,52 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
 
     let mut streams: Vec<StreamInfo> = Vec::with_capacity(parsed.tracks.len());
     let mut samples: Vec<SampleRef> = Vec::new();
-    let mut stbl_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(parsed.tracks.len());
     for (i, t) in parsed.tracks.iter().enumerate() {
         streams.push(build_stream_info(i as u32, t, codecs));
-        let start = samples.len();
-        expand_samples(t, i as u32, &mut samples)?;
-        stbl_ranges.push(start..samples.len());
+    }
+    // A movie without fragments whose tables are regular, interleaved within
+    // the 1 s window, and not truncated by a single audio edit is read from
+    // the tables as packets are asked for (see `demux_lazy.rs`); any other
+    // has every track's samples expanded here, merged into file order as they
+    // are.
+    let mut on_demand = !expand
+        && moofs.is_empty()
+        && parsed.tracks.iter().all(lazy::addressable)
+        && lazy::interleaved_within_window(&parsed.tracks, INTERLEAVE_WINDOW_US);
+    if on_demand
+        && parsed.tracks.iter().enumerate().any(|(i, t)| {
+            audio_trim::sample_table_keep_limit(t, i as u32, parsed.movie_timescale).is_some()
+        })
+    {
+        on_demand = false;
+    }
+    let mut has_stbl: Vec<bool> = vec![false; parsed.tracks.len()];
+    if !on_demand {
+        expand_tracks(&parsed.tracks, &mut samples)?;
+        for s in &samples {
+            if let Some(flag) = has_stbl.get_mut(s.track_idx as usize) {
+                *flag = true;
+            }
+        }
     }
 
     // Per-track running base_media_decode_time, used when a fragment's
     // `tfdt` box is absent. Initialised from the last DTS+duration of
     // the moov-derived samples for that track (zero if none).
     let mut next_dts: Vec<i64> = vec![0; parsed.tracks.len()];
-    for s in &samples {
-        let idx = s.track_idx as usize;
-        let end = s.dts.saturating_add(s.duration);
-        if end > next_dts[idx] {
-            next_dts[idx] = end;
+    // (Only fragments consume it: a file without them skips the pass.)
+    if !moofs.is_empty() {
+        for s in &samples {
+            let idx = s.track_idx as usize;
+            let end = s.dts().saturating_add(s.duration());
+            if end > next_dts[idx] {
+                next_dts[idx] = end;
+            }
         }
     }
 
     // Audio encoder delay and end padding from the edit list, the sample
-    // table and iTunSMPB (see `audio_trim`); last track first, so the
-    // samples a track drops past its edit leave earlier ranges in place.
+    // table and iTunSMPB (see `audio_trim`).
     let smpb = |i: usize| {
         let (track, value) = parsed.itunsmpb.as_ref()?;
         (*track == i)
@@ -317,19 +367,22 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             .flatten()
     };
     let fragmented = !moofs.is_empty();
-    let mut seek_trims: Vec<Option<audio_trim::SeekTrim>> = vec![None; parsed.tracks.len()];
-    for (i, t) in parsed.tracks.iter().enumerate().rev() {
+    let mut track_trims: Vec<Option<audio_trim::TrackTrim>> = vec![None; parsed.tracks.len()];
+    for (i, t) in parsed.tracks.iter().enumerate() {
         let codec = streams[i].params.codec_id.as_str();
-        let range = stbl_ranges[i].clone();
-        seek_trims[i] = audio_trim::sample_table(
-            t,
-            codec,
-            parsed.movie_timescale,
-            smpb(i),
-            fragmented,
-            &mut samples,
-            range,
-        );
+        track_trims[i] = if on_demand {
+            audio_trim::sample_table_lazy(t, i as u32, codec, parsed.movie_timescale, smpb(i))
+        } else {
+            audio_trim::sample_table(
+                t,
+                i as u32,
+                codec,
+                parsed.movie_timescale,
+                smpb(i),
+                fragmented,
+                &mut samples,
+            )
+        };
     }
 
     let mut senc_records: Vec<SencRecord> = Vec::new();
@@ -385,11 +438,11 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
                 continue;
             }
             best = match best {
-                None => Some((s.pts, ts)),
+                None => Some((s.pts(), ts)),
                 // `a/at < b/bt` ⇔ `a·bt < b·at` (timescales positive).
                 Some((b_pts, b_ts)) => {
-                    if (s.pts as i128) * (b_ts as i128) < (b_pts as i128) * (ts as i128) {
-                        Some((s.pts, ts))
+                    if (s.pts() as i128) * (b_ts as i128) < (b_pts as i128) * (ts as i128) {
+                        Some((s.pts(), ts))
                     } else {
                         Some((b_pts, b_ts))
                     }
@@ -401,14 +454,60 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
 
     // Audio tracks whose samples all come from fragments: the first one
     // skips the AAC priming (see `audio_trim::fragments`).
-    for (i, t) in parsed.tracks.iter().enumerate() {
-        if stbl_ranges[i].is_empty() {
-            let codec = streams[i].params.codec_id.as_str();
-            seek_trims[i] = audio_trim::fragments(t, i as u32, codec, smpb(i), &mut samples);
+    if !on_demand {
+        for (i, t) in parsed.tracks.iter().enumerate() {
+            if !has_stbl[i] {
+                let codec = streams[i].params.codec_id.as_str();
+                track_trims[i] = audio_trim::fragments(t, i as u32, codec, smpb(i), &samples);
+            }
         }
+
+        order_samples(&mut samples, &parsed.tracks);
     }
 
-    order_samples(&mut samples, &parsed.tracks);
+    // Per stream: the timestamp of the first presented packet (the
+    // smallest one — composition offsets reorder, and a file without
+    // an edit list need not start at zero) and, where the media header
+    // cannot state it, the duration. `mdhd.duration` covers the
+    // samples of the `moov` only (§8.4.2.3, all ones when unknown), so
+    // a track with fragments runs to the end of its last sample.
+    {
+        let mut first_pts: Vec<Option<i64>> = vec![None; streams.len()];
+        let mut media_end: Vec<i64> = vec![0; streams.len()];
+        if on_demand {
+            for (i, t) in parsed.tracks.iter().enumerate() {
+                (first_pts[i], media_end[i]) = lazy::first_presented_and_end(t, i as u32);
+            }
+        }
+        for s in &samples {
+            let i = s.track_idx as usize;
+            media_end[i] = media_end[i].max(s.media_dts.saturating_add(s.duration()));
+            if !s.discard && first_pts[i].is_none_or(|p| s.pts() < p) {
+                first_pts[i] = Some(s.pts());
+            }
+        }
+        for (i, st) in streams.iter_mut().enumerate() {
+            if let Some(p) = first_pts[i] {
+                // A packet an edit cuts into starts before the edit
+                // does; the stream starts where the edit list says.
+                let tl = &parsed.tracks[i].elst_timeline;
+                let edit_start = if tl.mapped {
+                    tl.segments.first().map(|seg| seg.pres_start)
+                } else {
+                    None
+                };
+                st.start_time = Some(edit_start.map_or(p, |e| p.max(e)));
+            }
+            let declared = parsed.tracks[i].duration;
+            let unknown = declared.is_none_or(|d| {
+                d == u64::MAX || (parsed.tracks[i].mdhd_version == 0 && d == u64::from(u32::MAX))
+            });
+            if unknown || !moofs.is_empty() {
+                let known = if unknown { 0 } else { st.duration.unwrap_or(0) };
+                st.duration = Some(known.max(media_end[i]));
+            }
+        }
+    }
 
     // Movie duration from mvhd (§8.2.2), with §8.8.2 `mehd`
     // (MovieExtendsHeaderBox) as fall-back for fragmented files. When
@@ -438,6 +537,21 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
     // that wants the untranslated number (e.g. CMAF live-edge probes
     // wanting to confirm a producer's sealed total against their own
     // running tally). Absent `mehd`, no key is emitted.
+    let pictures = std::mem::take(&mut parsed.pictures);
+    let chapters = if on_demand {
+        // Only the chapter track's samples are needed.
+        let listed: Vec<SampleRef> = chapter_track(&parsed.tracks)
+            .map(|list| {
+                lazy::TrackWalk::new(&parsed.tracks[list], list as u32)
+                    .filter(|s| !s.discard)
+                    .take(MAX_CHAPTERS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        read_chapter_list(&parsed.tracks, &listed, &mut *input, file_size)
+    } else {
+        read_chapter_list(&parsed.tracks, &samples, &mut *input, file_size)
+    };
     let mut metadata = parsed.metadata;
     if let Some(d) = parsed.mehd_fragment_duration {
         metadata.push(("mehd_fragment_duration".to_string(), d.to_string()));
@@ -897,27 +1011,126 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
         ));
     }
 
-    fill_params_from_samples(&mut streams, &parsed.tracks, &samples, &mut *input)?;
-    let gapless = gapless_timings(&parsed.tracks, &streams, &metadata, parsed.movie_timescale);
-    // Flat mirror of the typed accessor, the way the `elst_*` keys
+    fill_params_from_samples(&mut streams, &parsed.tracks, &mut *input, &|i, frame| {
+        if on_demand {
+            lazy::video_timing(&parsed.tracks[i], i as u32, frame)
+        } else {
+            let own = || {
+                samples
+                    .iter()
+                    .filter(move |s| s.track_idx as usize == i)
+                    .copied()
+            };
+            VideoTiming::of(own, frame)
+        }
+    })?;
+    // Decoded length of each track on its media timeline — the
+    // yardstick the gapless carriages are checked against. It is the
+    // sum of the sample durations (sample table and fragments alike),
+    // except that a compressed track of constant-duration frames whose
+    // final sample declares a shorter one (a writer trimming the
+    // padding in the time-to-sample table) still decodes a whole last
+    // frame.
+    let media_totals: Vec<u64> = {
+        // (count, first duration, sum, samples differing from first, last duration)
+        let mut acc = vec![(0u64, 0u64, 0u64, 0u64, 0u64); parsed.tracks.len()];
+        // Only a file with a gapless carriage needs the pass: an audio
+        // track with an edit list, or the metadata item.
+        let carriage = metadata
+            .iter()
+            .any(|(k, _)| k == "----:com.apple.iTunes:iTunSMPB")
+            || parsed
+                .tracks
+                .iter()
+                .any(|t| t.media_type == MediaType::Audio && !t.elst.is_empty());
+        let mut tally = |track: usize, d: u64| {
+            if let Some(a) = acc.get_mut(track) {
+                if a.0 == 0 {
+                    a.1 = d;
+                }
+                a.0 += 1;
+                a.2 = a.2.saturating_add(d);
+                a.3 += u64::from(d != a.1);
+                a.4 = d;
+            }
+        };
+        for s in samples.iter().filter(|_| carriage) {
+            tally(s.track_idx as usize, u64::from(s.duration));
+        }
+        if carriage && on_demand {
+            for (i, t) in parsed.tracks.iter().enumerate() {
+                if t.media_type == MediaType::Audio {
+                    acc[i] = lazy::duration_tally(t, i as u32);
+                }
+            }
+        }
+        acc.iter()
+            .zip(&parsed.tracks)
+            .map(|(&(count, first, sum, differing, last), t)| {
+                // Uncompressed audio has no frames to pad: a sample's
+                // duration is its length.
+                if differing == 1 && last < first && t.pcm.is_none() {
+                    count.saturating_mul(first)
+                } else {
+                    sum
+                }
+            })
+            .collect()
+    };
+    // §10.1 roll distance per track: its own description, else a
+    // movie fragment's.
+    let roll_distances: Vec<Option<i16>> = parsed
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let in_fragments = traf_sample_groups
+                .iter()
+                .filter(move |r| r.track_idx as usize == i)
+                .flat_map(|r| r.sgpd.iter());
+            audio_roll_distance(t, in_fragments)
+        })
+        .collect();
+    let gapless = gapless_timings(
+        &parsed.tracks,
+        &streams,
+        &metadata,
+        parsed.movie_timescale,
+        &media_totals,
+        &roll_distances,
+    );
+    // Flat mirror of the typed accessors, the way the `elst_*` keys
     // mirror `edit_list`.
-    for (s, g) in streams.iter_mut().zip(&gapless) {
+    for ((s, g), roll) in streams.iter_mut().zip(&gapless).zip(&roll_distances) {
+        let o = &mut s.params.options;
         if let Some(g) = g {
-            let o = &mut s.params.options;
             o.insert("gapless_priming".to_string(), g.priming.to_string());
             o.insert("gapless_valid".to_string(), g.valid.to_string());
             o.insert("gapless_remainder".to_string(), g.remainder.to_string());
             o.insert("gapless_source".to_string(), g.source.as_str().to_string());
+            if g.conflict {
+                o.insert("gapless_conflict".to_string(), "1".to_string());
+            }
+        }
+        if let Some(r) = roll {
+            o.insert("audio_roll_distance".to_string(), r.to_string());
         }
     }
-    Ok(Mp4Demuxer {
+    let mut demuxer = Mp4Demuxer {
         input,
         input_len: file_size,
         pcm_swap,
         streams,
         samples,
         cursor: 0,
+        on_demand: None,
+        sync_indexes: Vec::new(),
+        read_block: Vec::new(),
+        read_block_start: 0,
+        read_block_size: DEFAULT_READ_BLOCK_SIZE,
         metadata,
+        pictures,
+        chapters,
         duration_micros,
         sidxes,
         ssixes,
@@ -954,9 +1167,8 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
             volume: parsed.movie_volume,
             matrix: parsed.movie_matrix,
         },
-        track_timescales: parsed.tracks.iter().map(|t| t.timescale).collect(),
-        track_ids: parsed.tracks.iter().map(|t| t.track_id).collect(),
         gapless,
+        roll_distances,
         fragmented: parsed.fragmented,
         major_brand,
         track_headers: parsed.tracks.iter().map(|t| t.header).collect(),
@@ -974,10 +1186,20 @@ pub fn open_typed(mut input: Box<dyn ReadSeek>, codecs: &dyn CodecResolver) -> R
         tkhd_timestamps: parsed.tracks.iter().map(|t| t.tkhd_timestamps).collect(),
         mdhd_timestamps: parsed.tracks.iter().map(|t| t.mdhd_timestamps).collect(),
         last_sdi: None,
-        seek_pending: vec![false; seek_trims.len()],
-        seek_trims,
+        seek_pending: vec![false; track_trims.len()],
+        track_trims,
         packet_metadata: PacketMetadata::default(),
-    })
+    };
+    if on_demand {
+        match lazy::LazyTables::new(std::mem::take(&mut parsed.tracks)) {
+            Ok(tables) => demuxer.on_demand = Some(Box::new(tables)),
+            Err(tracks) => {
+                expand_tracks(&tracks, &mut demuxer.samples)?;
+                order_samples(&mut demuxer.samples, &tracks);
+            }
+        }
+    }
+    Ok(demuxer)
 }
 
 /// One ISO/IEC 23009-1 §5.10.3.3 `emsg` DASH Event Message Box
@@ -1111,8 +1333,8 @@ pub struct TfraRecord {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct TfraEntry {
-    /// Decoding time of the random-access sample in the track's media
-    /// timescale (NOT the movie timescale).
+    /// Presentation time of the random-access sample (§8.8.10.3) in
+    /// the track's media timescale (NOT the movie timescale).
     pub time: u64,
     /// File offset of the `moof` box containing the sample.
     pub moof_offset: u64,
@@ -1685,6 +1907,8 @@ struct ParsedMoov {
     /// total is the `mehd`.
     mehd_fragment_duration: Option<u64>,
     metadata: Vec<(String, String)>,
+    /// Images held by the movie's metadata item list.
+    pictures: Vec<AttachedPicture>,
     /// §8.1 (ISO/IEC 23001-7) — `pssh`
     /// ProtectionSystemSpecificHeaderBox entries collected at moov
     /// level. Each entry corresponds to one DRM system signalled in
@@ -1744,6 +1968,9 @@ struct Track {
     /// (`mdhd` describes when the *media* was created, `tkhd` the
     /// track), so both are kept rather than collapsed.
     mdhd_timestamps: HeaderTimestamps,
+    /// `mdhd` FullBox version: 0 has a 32-bit duration, whose
+    /// "unknown" value is 32 ones.
+    mdhd_version: u8,
     // Audio
     channels: Option<u16>,
     sample_rate: Option<u32>,
@@ -1766,7 +1993,7 @@ struct Track {
     // Sample tables.
     stts: Vec<(u32, u32)>, // (sample_count, sample_delta) — in media timescale
     stsc: Vec<(u32, u32, u32)>, // (first_chunk, samples_per_chunk, sample_description_index)
-    stsz: Vec<u32>,        // per-sample sizes (or `uniform`-derived vec of same size)
+    stsz: SampleSizes,
     chunk_offsets: Vec<u64>, // absolute file offsets (stco or co64)
     /// 1-based sample indices that are sync (key) frames. Empty means
     /// "all samples are sync frames" per ISO/IEC 14496-12.
@@ -2242,7 +2469,7 @@ pub struct CsgpBox {
     /// `index_msb_indicates_fragment_local_description` — flag layout
     /// **bit 7** (`flags & 0x80`). When set (legal only inside a `traf`),
     /// the most-significant bit of each `sample_group_description_index`,
-    /// at the field's [`index_field_bits`] width, is a *source selector*
+    /// at the field's [`Self::index_field_bits`] width, is a *source selector*
     /// rather than part of the index value: MSB = 0 → the index refers to
     /// the `trak`/`moov`-level `sgpd` (global); MSB = 1 → it refers to the
     /// fragment-local `sgpd` inside the enclosing `traf`. When clear, the
@@ -2254,7 +2481,7 @@ pub struct CsgpBox {
     /// Bit width (`4`, `8`, `16`, or `32`) of each
     /// `sample_group_description_index` field on disk — `4 << index_size_code`
     /// where `index_size_code = flags & 0x3`. The MSB convention of
-    /// [`index_msb_indicates_fragment_local_description`] locates the
+    /// [`Self::index_msb_indicates_fragment_local_description`] locates the
     /// source-selector bit at position `index_field_bits - 1`, so a
     /// resolver needs this to mask it correctly.
     pub index_field_bits: u8,
@@ -2360,7 +2587,7 @@ impl CsgpBox {
     ///   never exceeds the track's real sample count.
     ///
     /// Each emitted index is run through the box's MSB convention via
-    /// [`resolve_csgp_index`], so fragment-local vs global selection is
+    /// `resolve_csgp_index`, so fragment-local vs global selection is
     /// already split out (see
     /// [`CsgpBox::index_msb_indicates_fragment_local_description`]).
     pub fn resolve_samples(&self, total_samples: usize) -> Vec<CsgpResolvedIndex> {
@@ -3034,18 +3261,47 @@ struct ElstTimeline {
 }
 
 impl ElstTimeline {
-    /// Map a sample's media composition time to `(delta, presented)`:
-    /// `delta` is added to the sample's CTS and DTS to land it on the
-    /// presentation timeline, and `presented` is false when the edit
-    /// list never presents this composition time (decode pre-roll
-    /// before the first segment, or media excised between segments) —
-    /// surfaced as the packet `discard` flag.
+    /// Map a sample's media composition time to `(delta, presented)`
+    /// treating it as an instant; see [`Self::delta_for_span`].
+    #[cfg(test)]
     fn delta_for_cts(&self, cts: i64) -> (i64, bool) {
+        self.delta_for_span(cts, 0)
+    }
+
+    /// Map a sample occupying `[cts, cts + duration)` on the media
+    /// composition timeline to `(delta, presented)`: `delta` is added
+    /// to the sample's CTS and DTS to land it on the presentation
+    /// timeline, and `presented` is false when the edit list presents
+    /// no part of the sample (decode pre-roll that ends at or before
+    /// the first segment, or media excised between segments) —
+    /// surfaced as the packet `discard` flag. A sample that straddles
+    /// a segment start is presented: part of its output (the tail of
+    /// an audio frame the edit cuts into, §8.6.6) is on the timeline,
+    /// and trimming inside it is the consumer's job.
+    /// The first media time after `t` at which a mapped segment starts
+    /// or ends.
+    fn next_boundary_after(&self, t: i64) -> Option<i64> {
+        if !self.mapped {
+            return None;
+        }
+        self.segments
+            .iter()
+            .flat_map(|s| {
+                let end = (s.dur > 0).then(|| s.media_start.saturating_add(s.dur));
+                [Some(s.media_start), end]
+            })
+            .flatten()
+            .filter(|&b| b > t)
+            .min()
+    }
+
+    fn delta_for_span(&self, cts: i64, duration: i64) -> (i64, bool) {
         if !self.mapped || self.segments.is_empty() {
             // Legacy single-shift behaviour: subtract the first
             // non-empty edit's media_time.
             return (self.leading_shift.saturating_neg(), true);
         }
+        let end = cts.saturating_add(duration.max(0));
         let first = &self.segments[0];
         if cts < first.media_start {
             // Decode pre-roll: media before the first mapped
@@ -3053,18 +3309,17 @@ impl ElstTimeline {
             // samples ahead of an initial trim). Extrapolate the first
             // segment's delta so pre-roll timestamps stay ordered
             // (they land before the segment's presentation start).
-            return (first.pres_start.saturating_sub(first.media_start), false);
+            return (
+                first.pres_start.saturating_sub(first.media_start),
+                end > first.media_start,
+            );
         }
         // Last segment whose media_start <= cts (media-monotonic list,
         // so this is the innermost candidate).
-        let mut chosen = 0usize;
-        for (i, s) in self.segments.iter().enumerate() {
-            if s.media_start <= cts {
-                chosen = i;
-            } else {
-                break;
-            }
-        }
+        let chosen = self
+            .segments
+            .partition_point(|s| s.media_start <= cts)
+            .saturating_sub(1);
         let s = &self.segments[chosen];
         let delta = s.pres_start.saturating_sub(s.media_start);
         let in_range = s.dur == 0 || cts < s.media_start.saturating_add(s.dur);
@@ -3072,12 +3327,16 @@ impl ElstTimeline {
             (delta, true)
         } else {
             // Past the declared end of the chosen segment. Between two
-            // segments the media is excised (not presented); past the
-            // *last* segment we keep presenting — real files routinely
+            // segments the media is excised (not presented) unless the
+            // sample reaches into the next one; past the *last*
+            // segment we keep presenting — real files routinely
             // declare an elst duration a frame or two short of the
             // track, and §8.6.6.3 models the tail as an implicit empty
             // edit on the *movie* timeline, not a sample drop.
-            (delta, chosen == self.segments.len() - 1)
+            match self.segments.get(chosen + 1) {
+                Some(next) => (delta, end > next.media_start),
+                None => (delta, true),
+            }
         }
     }
 }
@@ -3095,15 +3354,24 @@ fn build_elst_timeline(
 ) -> ElstTimeline {
     let leading_shift = elst_leading_media_time(elst);
     let mut segments: Vec<ElstMappedSegment> = Vec::new();
-    let mut pres: i128 = 0;
+    // Movie ticks to the nearest media tick. The edits are summed in
+    // movie ticks and each boundary converted on its own, so rounding
+    // does not accumulate from one edit to the next.
+    let to_media = |movie: u128| -> i64 {
+        if movie_timescale == 0 {
+            return 0;
+        }
+        let scale = u128::from(movie_timescale);
+        let d = movie
+            .saturating_mul(u128::from(media_timescale))
+            .saturating_add(scale / 2)
+            / scale;
+        i64::try_from(d).unwrap_or(i64::MAX)
+    };
+    let mut pres_movie: u128 = 0;
     for e in elst {
-        let dur_media: i64 = if movie_timescale > 0 {
-            let d = (e.segment_duration as u128).saturating_mul(media_timescale as u128)
-                / movie_timescale as u128;
-            i64::try_from(d).unwrap_or(i64::MAX)
-        } else {
-            0
-        };
+        let start = to_media(pres_movie);
+        pres_movie = pres_movie.saturating_add(u128::from(e.segment_duration));
         let rate_integer = (e.media_rate >> 16) as i16;
         if e.media_time == -1 || rate_integer == 0 {
             // Empty edit or dwell: presentation time advances, no
@@ -3111,15 +3379,13 @@ fn build_elst_timeline(
             // composition instant `media_time` — repeating a frame is
             // a renderer concern; at the container layer it inserts
             // presentation time exactly like an empty edit.)
-            pres = pres.saturating_add(dur_media as i128);
             continue;
         }
         segments.push(ElstMappedSegment {
-            pres_start: i64::try_from(pres).unwrap_or(i64::MAX),
+            pres_start: start,
             media_start: e.media_time,
-            dur: dur_media,
+            dur: to_media(pres_movie).saturating_sub(start),
         });
-        pres = pres.saturating_add(dur_media as i128);
     }
     // Media-monotonicity: non-decreasing media_start AND
     // non-decreasing delta across successive segments (see type docs).
@@ -3156,6 +3422,8 @@ fn parse_moov(moov: &[u8], file_size: u64) -> Result<ParsedMoov> {
     let mut out = ParsedMoov::default();
     let mut cur = std::io::Cursor::new(moov);
     let end = moov.len() as u64;
+    // Samples described so far, across tracks.
+    let mut sample_total: u64 = 0;
     // First pass: collect tracks + mvhd + metadata.
     while cur.position() < end {
         let hdr = match read_box_header(&mut cur)? {
@@ -3165,22 +3433,38 @@ fn parse_moov(moov: &[u8], file_size: u64) -> Result<ParsedMoov> {
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             TRAK => {
-                let body = read_bytes_vec(&mut cur, psz)?;
-                if let Some(t) = parse_trak(&body, file_size)? {
+                let body = take_slice(&mut cur, psz)?;
+                if let Some(t) = parse_trak(body, file_size)? {
+                    // Whole-movie sample budget. Each track's tables
+                    // are individually bounded by the bytes that back
+                    // them, but a constant-size `stsz` backs its count
+                    // with file bytes any number of tracks can claim
+                    // again — a few hundred bytes of `trak` each. No
+                    // movie describes more than two samples per byte
+                    // of file (the densest table, 4-bit `stz2`, is two
+                    // a byte), so past that the file is forged and
+                    // would only buy a per-sample record 70 times its
+                    // size.
+                    sample_total = sample_total.saturating_add(t.stsz.len() as u64);
+                    if sample_total > file_size.max(4096).saturating_mul(2) {
+                        return Err(Error::invalid(
+                            "MP4: sample tables describe more samples than the file can back",
+                        ));
+                    }
                     out.tracks.push(t);
                 }
             }
             MVHD => {
-                let body = read_bytes_vec(&mut cur, psz)?;
-                parse_mvhd(&body, &mut out)?;
+                let body = take_slice(&mut cur, psz)?;
+                parse_mvhd(body, &mut out)?;
             }
             UDTA | META => {
-                let body = read_bytes_vec(&mut cur, psz)?;
+                let body = take_slice(&mut cur, psz)?;
                 let before = out.metadata.len();
                 if hdr.fourcc == UDTA {
-                    parse_udta(&body, &mut out.metadata);
+                    parse_udta(body, &mut out.metadata, &mut out.pictures);
                 } else {
-                    parse_meta(&body, &mut out.metadata);
+                    parse_meta(body, &mut out.metadata, &mut out.pictures);
                 }
                 // iTunSMPB describes the stream FFmpeg created last (a
                 // freeform item of any `mean`, as `mov_read_custom` takes
@@ -3194,10 +3478,10 @@ fn parse_moov(moov: &[u8], file_size: u64) -> Result<ParsedMoov> {
                 }
             }
             MVEX => {
-                let body = read_bytes_vec(&mut cur, psz)?;
+                let body = take_slice(&mut cur, psz)?;
                 out.fragmented = true;
                 parse_mvex(
-                    &body,
+                    body,
                     &mut out.tracks,
                     &mut out.mehd_fragment_duration,
                     &mut out.leva,
@@ -3214,8 +3498,8 @@ fn parse_moov(moov: &[u8], file_size: u64) -> Result<ParsedMoov> {
                 // file parseable (DRM-free playback may still be
                 // intended, and an opaque DRM box should not brick the
                 // demuxer).
-                let body = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(p) = parse_pssh(&body) {
+                let body = take_slice(&mut cur, psz)?;
+                if let Ok(p) = parse_pssh(body) {
                     out.psshes.push(p);
                 }
             }
@@ -3226,7 +3510,7 @@ fn parse_moov(moov: &[u8], file_size: u64) -> Result<ParsedMoov> {
             // recovery policy as the 4CC form: a malformed instance is
             // dropped, not fatal. Unknown usertypes are skipped.
             UUID => {
-                let body = read_bytes_vec(&mut cur, psz)?;
+                let body = take_slice(&mut cur, psz)?;
                 if body.len() >= 16
                     && body[..16] == PIFF_PSSH_USERTYPE
                     && let Ok(p) = parse_piff_pssh(&body[16..])
@@ -3265,8 +3549,8 @@ fn parse_mvex(
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             TREX => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_trex(&b, tracks)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_trex(b, tracks)?;
             }
             // §8.8.2 — `mehd` MovieExtendsHeaderBox. Optional FullBox
             // (`Quantity: Zero or one`). v0 → 32-bit fragment_duration;
@@ -3276,8 +3560,8 @@ fn parse_mvex(
             // is non-fatal: we drop it but keep the file parseable
             // (the demuxer falls back to mvhd.duration in that case).
             MEHD => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(d) = parse_mehd(&b) {
+                let b = take_slice(&mut cur, psz)?;
+                if let Ok(d) = parse_mehd(b) {
                     // Spec allows only one per mvex; if a second
                     // mehd appears we keep the first (defensive — the
                     // file is malformed and the rest of our parser
@@ -3299,9 +3583,9 @@ fn parse_mvex(
             // / `leva_<n>` metadata channel. A malformed leva is
             // non-fatal: dropped, file remains parseable.
             LEVA => {
-                let b = read_bytes_vec(&mut cur, psz)?;
+                let b = take_slice(&mut cur, psz)?;
                 if leva.is_none()
-                    && let Ok(r) = parse_leva(&b)
+                    && let Ok(r) = parse_leva(b)
                 {
                     *leva = Some(r);
                 }
@@ -3316,8 +3600,8 @@ fn parse_mvex(
             // the flat `trep_<n>` metadata channel. A malformed trep is
             // non-fatal: dropped, file remains parseable.
             TREP => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(r) = parse_trep(&b) {
+                let b = take_slice(&mut cur, psz)?;
+                if let Ok(r) = parse_trep(b) {
                     treps.push(r);
                 }
             }
@@ -3466,7 +3750,11 @@ fn read_matrix(d: &[u8]) -> [i32; 9] {
 
 /// Parse a `udta` box body. May contain 3GPP-style boxes (titl/auth/cprt/…)
 /// and/or an iTunes-style `meta` subtree.
-fn parse_udta(body: &[u8], metadata: &mut Vec<(String, String)>) {
+fn parse_udta(
+    body: &[u8],
+    metadata: &mut Vec<(String, String)>,
+    pictures: &mut Vec<AttachedPicture>,
+) {
     let mut cur = std::io::Cursor::new(body);
     let end = body.len() as u64;
     while cur.position() < end {
@@ -3482,7 +3770,7 @@ fn parse_udta(body: &[u8], metadata: &mut Vec<(String, String)>) {
         cur.set_position((start + psz) as u64);
         let payload = &body[start..start + psz];
         match &hdr.fourcc {
-            b"meta" => parse_meta(payload, metadata),
+            b"meta" => parse_meta(payload, metadata, pictures),
             // 3GPP TS 26.244: titl / auth / cprt / dscp — body is a
             // FullBox (1 version + 3 flags) then 2-byte language code
             // then UTF-8 (or UTF-16 if BOM) string.
@@ -3512,7 +3800,11 @@ fn parse_udta(body: &[u8], metadata: &mut Vec<(String, String)>) {
 /// Parse a `meta` box body (iTunes-style or ISO-BMFF). The body is a
 /// FullBox (4 bytes of version/flags), then a series of child boxes
 /// including `hdlr` (identifies the scheme) and `ilst` (the item list).
-fn parse_meta(body: &[u8], metadata: &mut Vec<(String, String)>) {
+fn parse_meta(
+    body: &[u8],
+    metadata: &mut Vec<(String, String)>,
+    pictures: &mut Vec<AttachedPicture>,
+) {
     if body.len() < 4 {
         return;
     }
@@ -3531,14 +3823,79 @@ fn parse_meta(body: &[u8], metadata: &mut Vec<(String, String)>) {
         }
         cur.set_position((start + psz) as u64);
         if hdr.fourcc == ILST {
-            parse_ilst(&body[4 + start..4 + start + psz], metadata);
+            parse_ilst(&body[4 + start..4 + start + psz], metadata, pictures);
         }
     }
 }
 
+/// What the `data` atom of a metadata item holds, by its type
+/// indicator (QuickTime File Format, "Well-known data types",
+/// Table 3-5).
+enum ItemValue {
+    Text(String),
+    Picture(&'static str, Vec<u8>),
+}
+
+/// Decode a metadata `data` atom body: a 4-byte type indicator (a zero
+/// byte, then the 24-bit well-known type), a 4-byte locale, the value.
+fn decode_item_data(data_body: &[u8]) -> Option<ItemValue> {
+    if data_body.len() <= 8 || data_body[0] != 0 {
+        return None;
+    }
+    let value = &data_body[8..];
+    let well_known = u32::from_be_bytes([0, data_body[1], data_body[2], data_body[3]]);
+    let text = |s: String| {
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(ItemValue::Text(s))
+    };
+    match well_known {
+        // UTF-8 (1) and its sort variant (4).
+        1 | 4 => text(String::from_utf8_lossy(value).into_owned()),
+        // UTF-16BE (2) and its sort variant (5).
+        2 | 5 => {
+            let units: Vec<u16> = value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_be_bytes(*p))
+                .collect();
+            text(String::from_utf16_lossy(&units))
+        }
+        13 => Some(ItemValue::Picture("image/jpeg", value.to_vec())),
+        14 => Some(ItemValue::Picture("image/png", value.to_vec())),
+        27 => Some(ItemValue::Picture("image/bmp", value.to_vec())),
+        // Big-endian signed (21) / unsigned (22) integers of 1, 2, 3,
+        // 4 or 8 bytes.
+        21 | 22 if matches!(value.len(), 1 | 2 | 3 | 4 | 8) => {
+            let negative = well_known == 21 && value[0] & 0x80 != 0;
+            let mut wide = [if negative { 0xFF } else { 0 }; 8];
+            wide[8 - value.len()..].copy_from_slice(value);
+            Some(ItemValue::Text(if well_known == 21 {
+                i64::from_be_bytes(wide).to_string()
+            } else {
+                u64::from_be_bytes(wide).to_string()
+            }))
+        }
+        // No type indicated (0): text when it is text. A binary record
+        // (track / disc numbers) has no documented layout here and is
+        // not passed off as a string.
+        0 => match std::str::from_utf8(value) {
+            Ok(v) if !v.chars().any(char::is_control) => text(v.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Parse an `ilst` (iTunes-style item list). Each child is a FourCC-keyed
-/// box whose payload contains a `data` subbox with the value.
-fn parse_ilst(body: &[u8], metadata: &mut Vec<(String, String)>) {
+/// box whose payload contains a `data` subbox with the value. An item
+/// whose value is an image (well-known type JPEG / PNG / BMP) becomes an
+/// attached picture whatever its key.
+fn parse_ilst(
+    body: &[u8],
+    metadata: &mut Vec<(String, String)>,
+    pictures: &mut Vec<AttachedPicture>,
+) {
     let mut cur = std::io::Cursor::new(body);
     let end = body.len() as u64;
     while cur.position() < end {
@@ -3561,10 +3918,6 @@ fn parse_ilst(body: &[u8], metadata: &mut Vec<(String, String)>) {
             continue;
         }
         let key = ilst_key_for(&hdr.fourcc);
-        if key.is_none() {
-            continue;
-        }
-        let key = key.unwrap();
         let mut sub = std::io::Cursor::new(item);
         let sub_end = item.len() as u64;
         while sub.position() < sub_end {
@@ -3578,15 +3931,25 @@ fn parse_ilst(body: &[u8], metadata: &mut Vec<(String, String)>) {
                 break;
             }
             sub.set_position((sub_start + sub_psz) as u64);
-            if sh.fourcc == DATA {
-                // data box: 4 bytes type_indicator + 4 bytes locale + payload.
-                let data_body = &item[sub_start..sub_start + sub_psz];
-                if data_body.len() > 8 {
-                    let value = String::from_utf8_lossy(&data_body[8..]).trim().to_string();
-                    if !value.is_empty() {
+            if sh.fourcc != DATA {
+                continue;
+            }
+            match decode_item_data(&item[sub_start..sub_start + sub_psz]) {
+                Some(ItemValue::Text(value)) => {
+                    if let Some(key) = key {
                         metadata.push((key.into(), value));
                     }
                 }
+                Some(ItemValue::Picture(mime, data)) => {
+                    // The first image of an item list is the cover.
+                    let role = if pictures.is_empty() {
+                        PictureType::FrontCover
+                    } else {
+                        PictureType::Other
+                    };
+                    pictures.push(AttachedPicture::new(mime, role).with_data(data));
+                }
+                None => {}
             }
         }
     }
@@ -5361,7 +5724,7 @@ pub fn build_idat_box(data: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Serialise one [`ItemProperty`] into a complete property box (header +
-/// body). The inverse of [`parse_item_property`]; the `ItemFullProperty`
+/// body). The inverse of `parse_item_property`; the `ItemFullProperty`
 /// types (`ispe` / `pixi` / `rloc` / `auxC`) emit the 4-byte FullBox
 /// version/flags preamble (version 0, flags 0 — `auxC` likewise writes
 /// flags 0). [`ItemProperty::Other`] re-emits its preserved bytes verbatim.
@@ -5542,7 +5905,7 @@ pub fn build_iprp_box(p: &ItemProperties) -> Option<Vec<u8>> {
 /// [`EntityToGroup`]. The box type is the record's `grouping_type`; the
 /// body is the 4-byte FullBox preamble (version 0, flags 0) + `group_id`
 /// (u32) + `num_entities_in_group` (u32) + the `entity_id` array. The
-/// byte-exact inverse of [`parse_entity_to_group`].
+/// byte-exact inverse of `parse_entity_to_group`.
 pub fn build_entity_to_group_box(g: &EntityToGroup) -> Vec<u8> {
     let mut body = vec![0u8; 4]; // FullBox(0, 0)
     body.extend_from_slice(&g.group_id.to_be_bytes());
@@ -5687,6 +6050,7 @@ fn parse_trak(body: &[u8], file_size: u64) -> Result<Option<Track>> {
         duration: None,
         tkhd_timestamps: HeaderTimestamps::default(),
         mdhd_timestamps: HeaderTimestamps::default(),
+        mdhd_version: 0,
         channels: None,
         sample_rate: None,
         sample_size_bits: None,
@@ -5698,7 +6062,7 @@ fn parse_trak(body: &[u8], file_size: u64) -> Result<Option<Track>> {
         esds_oti: None,
         stts: Vec::new(),
         stsc: Vec::new(),
-        stsz: Vec::new(),
+        stsz: SampleSizes::default(),
         chunk_offsets: Vec::new(),
         stss: Vec::new(),
         ctts: Vec::new(),
@@ -5757,38 +6121,38 @@ fn parse_trak(body: &[u8], file_size: u64) -> Result<Option<Track>> {
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             TKHD => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_tkhd(&sub, &mut t)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_tkhd(sub, &mut t)?;
             }
             MDIA => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_mdia(&sub, &mut t, file_size)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_mdia(sub, &mut t, file_size)?;
                 has_media = true;
             }
             EDTS => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_edts(&sub, &mut t)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_edts(sub, &mut t)?;
             }
             TREF => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_tref(&sub, &mut t)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_tref(sub, &mut t)?;
             }
             TRGR => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_trgr(&sub, &mut t)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_trgr(sub, &mut t)?;
             }
             LOAD => {
                 // QuickTime Track Load Settings Atom: keep the first
                 // parseable instance; a malformed one is dropped
                 // (informational) so the trak walk never aborts.
-                let sub = read_bytes_vec(&mut cur, psz)?;
+                let sub = take_slice(&mut cur, psz)?;
                 if t.load_settings.is_none() {
-                    t.load_settings = parse_load_settings(&sub);
+                    t.load_settings = parse_load_settings(sub);
                 }
             }
             UDTA => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_track_udta(&sub, &mut t);
+                let sub = take_slice(&mut cur, psz)?;
+                parse_track_udta(sub, &mut t);
             }
             _ => {
                 skip_cursor_bytes(&mut cur, psz);
@@ -5999,7 +6363,7 @@ fn parse_tsel(body: &[u8], t: &mut Track) {
 }
 
 /// Serialise a `cprt` (CopyrightBox, ISO/IEC 14496-12 §8.10.2) — the
-/// byte-exact inverse of [`parse_cprt`] (FullBox version 0, flags 0).
+/// byte-exact inverse of `parse_cprt` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then the 16-bit packed `language`
 /// word (bit 15 pad, three 5-bit ISO 639-2/T characters each `ASCII -
@@ -6031,7 +6395,7 @@ pub fn build_cprt_box(language: &[u8; 3], notice: &str) -> Option<Vec<u8>> {
 }
 
 /// Serialise a `kind` (KindBox, ISO/IEC 14496-12 §8.10.4) — the byte-exact
-/// inverse of [`parse_kind`] (FullBox version 0, flags 0).
+/// inverse of `parse_kind` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then two NUL-terminated UTF-8 C
 /// strings — the `schemeURI` then the `value` (§8.10.4.2). The `value`
@@ -6056,7 +6420,7 @@ pub fn build_kind_box(scheme_uri: &str, value: &str) -> Option<Vec<u8>> {
 }
 
 /// Serialise a `tsel` (TrackSelectionBox, ISO/IEC 14496-12 §8.10.3) — the
-/// byte-exact inverse of [`parse_tsel`] (FullBox version 0, flags 0).
+/// byte-exact inverse of `parse_tsel` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then the 32-bit signed `switch_group`
 /// (§8.10.3.3), then the `attribute_list` as a sequence of 4-byte FourCCs
@@ -6279,7 +6643,7 @@ fn parse_stsg(body: &[u8]) -> Option<SubTrackSampleGroup> {
 }
 
 /// Serialise an `stsg` (SubTrackSampleGroupBox, ISO/IEC 14496-12 §8.14.6)
-/// — the byte-exact inverse of [`parse_stsg`] (FullBox version 0, flags 0).
+/// — the byte-exact inverse of `parse_stsg` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, 4-byte `grouping_type` FourCC, 2-byte
 /// big-endian `item_count` (= `indices.len()`), then `item_count` 4-byte
@@ -6300,7 +6664,7 @@ pub fn build_stsg_box(grouping_type: &[u8; 4], indices: &[u32]) -> Option<Vec<u8
 }
 
 /// Serialise an `stri` (SubTrackInformationBox, ISO/IEC 14496-12 §8.14.4)
-/// — the byte-exact inverse of [`parse_stri`] (FullBox version 0, flags 0).
+/// — the byte-exact inverse of `parse_stri` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, 2-byte signed `switch_group`, 2-byte
 /// signed `alternate_group`, 4-byte unsigned `sub_track_ID`, then the
@@ -6333,7 +6697,7 @@ pub fn build_stri_box(
 /// (§8.14.6) per `(grouping_type, indices)` pair, in supplied order. When
 /// `sample_groups` is empty no `strd` is emitted (the box is optional and
 /// would otherwise be a content-free container). The result re-parses
-/// through [`parse_strk`] to the same sub-track record.
+/// through `parse_strk` to the same sub-track record.
 ///
 /// Returns `None` if any sample group's index list exceeds the 16-bit
 /// `item_count` cap (propagated from [`build_stsg_box`]).
@@ -6422,7 +6786,7 @@ fn parse_tref(body: &[u8], t: &mut Track) -> Result<()> {
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let child = read_bytes_vec(&mut cur, psz)?;
+        let child = take_slice(&mut cur, psz)?;
         // §8.3.3.2 — child body is "unsigned int(32) track_IDs[]"; size
         // not stored, derived from box length. Reject malformed
         // sub-boxes whose body isn't a whole number of u32s — that's a
@@ -6450,7 +6814,7 @@ fn parse_tref(body: &[u8], t: &mut Track) -> Result<()> {
 
 /// Serialise a `tref` (TrackReferenceBox, ISO/IEC 14496-12 §8.3.3) from a
 /// list of `(reference_type, track_IDs)` pairs — the byte-exact inverse of
-/// [`parse_tref`].
+/// `parse_tref`.
 ///
 /// The outer `tref` is a plain container box (no FullBox version/flags).
 /// Each pair becomes one `TrackReferenceTypeBox` whose FourCC is the
@@ -6461,7 +6825,7 @@ fn parse_tref(body: &[u8], t: &mut Track) -> Result<()> {
 /// uniqueness — that is the caller's responsibility.
 ///
 /// Per §8.3.3.3 a `track_ID` is "never zero"; a pair carrying a zero ID is
-/// rejected (a zero would be silently dropped by [`parse_tref`], breaking
+/// rejected (a zero would be silently dropped by `parse_tref`, breaking
 /// round-trip). An empty `track_IDs` array for a type is permitted (the
 /// box is legal but references nothing). Returns `None` if any pair
 /// carries a zero `track_ID`.
@@ -6526,7 +6890,7 @@ fn parse_trgr(body: &[u8], t: &mut Track) -> Result<()> {
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let child = read_bytes_vec(&mut cur, psz)?;
+        let child = take_slice(&mut cur, psz)?;
         // FullBox preamble (4) + track_group_id (4) = 8 bytes minimum.
         if child.len() < 8 {
             return Err(Error::invalid(
@@ -6548,7 +6912,7 @@ fn parse_trgr(body: &[u8], t: &mut Track) -> Result<()> {
 
 /// Serialise a `trgr` (TrackGroupBox, ISO/IEC 14496-12 §8.3.4) from a list
 /// of `(track_group_type, track_group_id)` pairs — the byte-exact inverse
-/// of [`parse_trgr`].
+/// of `parse_trgr`.
 ///
 /// The outer `trgr` is a plain container box (no FullBox preamble). Each
 /// pair becomes one `TrackGroupTypeBox` whose FourCC is the
@@ -6581,8 +6945,8 @@ fn parse_edts(body: &[u8], t: &mut Track) -> Result<()> {
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             ELST => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_elst(&b, t)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_elst(b, t)?;
             }
             _ => skip_cursor_bytes(&mut cur, psz),
         }
@@ -6693,9 +7057,10 @@ fn elst_leading_media_time(elst: &[ElstEntry]) -> i64 {
 }
 
 /// Gapless timing of an audio track ([`Mp4Demuxer::gapless_timing`]):
-/// encoder priming before the first valid sample, the valid samples,
-/// and the padding (remainder) after them, so a consumer can trim the
-/// decoded PCM to the original length.
+/// encoder priming before the first valid sample (the start skip), the
+/// valid samples (the exact length of the original signal), and the
+/// padding after them (the end trim), so a consumer can cut the decoded
+/// PCM to the original length.
 ///
 /// All three counts are in samples at the stream's reported
 /// `params.sample_rate` — the rate the decoder emits. An HE-AAC file
@@ -6704,8 +7069,46 @@ fn elst_leading_media_time(elst: &[ElstEntry]) -> i64 {
 /// they are scaled by the SBR factor here so they line up with the
 /// reported rate.
 ///
+/// # Carriages and precedence
+///
+/// Three carriages are read:
+///
+/// 1. **Signalled edit list** — one media edit (after any leading
+///    empty edits) on a track that has a `roll` or `prol` sample group
+///    description (ISO/IEC 14496-12 §10.1; QuickTime File Format
+///    appendix G): `priming = media_time`, `valid = segment_duration`.
+///    The group is what says the edit excludes encoder delay.
+/// 2. **`iTunSMPB`** — the freeform metadata item, applied to the first
+///    audio track: sample-exact priming, padding and original length.
+/// 3. **Plain trimming edit list** — the same single media edit on a
+///    track *without* a roll group, reported only when it trims
+///    something (§8.6.6: the presentation starts at `media_time`).
+///
+/// `segment_duration` is in the movie timescale, so an edit list's
+/// `valid` is exact only to one movie tick; `iTunSMPB` is exact.
+/// Reconciliation:
+///
+/// * `iTunSMPB` and an edit list **agree** when their priming is equal
+///   and their valid counts differ by no more than one movie-timescale
+///   tick (or the edit is open-ended, `segment_duration == 0`): the
+///   sample-exact `iTunSMPB` numbers are reported.
+/// * `iTunSMPB` against a **signalled** edit list that disagrees: the
+///   edit list wins — it is the normative timeline, and it is what the
+///   packet timestamps and `discard` flags already reflect — unless it
+///   describes more samples than the track holds while `iTunSMPB` does
+///   not. [`GaplessTiming::conflict`] is set.
+/// * `iTunSMPB` against a **plain** edit list that disagrees:
+///   `iTunSMPB` wins (without the roll group an edit list is not a
+///   statement about encoder delay); `conflict` is set when the edit
+///   list trims at all.
+///
+/// The remainder of an edit-list result is the rest of the track:
+/// its decoded length (the sum of its sample durations) minus priming
+/// and valid.
+///
 /// Mirrored on the stream's `params.options` as `gapless_priming` /
-/// `gapless_valid` / `gapless_remainder` / `gapless_source`.
+/// `gapless_valid` / `gapless_remainder` / `gapless_source`, plus
+/// `gapless_conflict = 1` when the carriages contradict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GaplessTiming {
@@ -6719,22 +7122,35 @@ pub struct GaplessTiming {
     pub remainder: u64,
     /// Which carrier the numbers came from.
     pub source: GaplessSource,
+    /// True when the file holds two carriages that contradict each
+    /// other; the numbers are the ones the documented precedence
+    /// picked.
+    pub conflict: bool,
 }
 
 impl GaplessTiming {
-    /// A timing record with every field given.
+    /// A timing record with every count given and no conflict.
     pub fn new(priming: u64, valid: u64, remainder: u64, source: GaplessSource) -> Self {
         Self {
             priming,
             valid,
             remainder,
             source,
+            conflict: false,
         }
+    }
+
+    /// Set [`Self::conflict`].
+    pub fn with_conflict(mut self, conflict: bool) -> Self {
+        self.conflict = conflict;
+        self
     }
 
     /// `priming + valid + remainder`: the decoded length of the track.
     pub fn total(&self) -> u64 {
-        self.priming + self.valid + self.remainder
+        self.priming
+            .saturating_add(self.valid)
+            .saturating_add(self.remainder)
     }
 }
 
@@ -6744,16 +7160,21 @@ impl GaplessTiming {
 pub enum GaplessSource {
     /// The iTunes `iTunSMPB` freeform item (M4A).
     ITunSmpb,
-    /// A single-entry `elst` on a track with an AAC `roll` sample group.
+    /// A single media edit on a track with a `roll` / `prol` sample
+    /// group.
     EditList,
+    /// A single media edit that trims the track, with no roll group.
+    EditListTrim,
 }
 
 impl GaplessSource {
-    /// The `gapless_source` option value: `"iTunSMPB"` or `"elst"`.
+    /// The `gapless_source` option value: `"iTunSMPB"`, `"elst"` or
+    /// `"elst-trim"`.
     pub fn as_str(&self) -> &'static str {
         match self {
             GaplessSource::ITunSmpb => "iTunSMPB",
             GaplessSource::EditList => "elst",
+            GaplessSource::EditListTrim => "elst-trim",
         }
     }
 }
@@ -6766,19 +7187,71 @@ fn parse_itunsmpb(value: &str) -> Option<(u64, u64, u64)> {
         .take(4)
         .map(|w| u64::from_str_radix(w, 16).ok())
         .collect::<Option<_>>()?;
-    (f.len() == 4).then(|| (f[1], f[2], f[3]))
+    // An item with no valid length says nothing (a writer's
+    // placeholder that was never filled in).
+    (f.len() == 4 && f[3] != 0).then(|| (f[1], f[2], f[3]))
+}
+
+/// The `iTunSMPB` value for the given counts, in the twelve-field
+/// layout the item is found in: a zero field, priming and padding as
+/// eight hex digits, the valid count as sixteen, then eight zero
+/// fields, each preceded by a space.
+pub fn format_itunsmpb(priming: u32, remainder: u32, valid: u64) -> String {
+    let mut s = format!(" 00000000 {priming:08X} {remainder:08X} {valid:016X}");
+    for _ in 0..8 {
+        s.push_str(" 00000000");
+    }
+    s
+}
+
+/// `a * num / den` without intermediate overflow, saturating; a zero
+/// `den` yields zero.
+fn scale_count(a: u64, num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(a) * u128::from(num) / u128::from(den)).unwrap_or(u64::MAX)
+}
+
+/// The `roll_distance` of a track's audio `roll` / `prol` sample group
+/// description (§10.1.1.2), `roll` first: from the track's own sample
+/// table, else from the first movie fragment of the track that
+/// carries one (`fragment_sgpd`, in file order).
+fn audio_roll_distance<'a>(
+    t: &'a Track,
+    fragment_sgpd: impl Iterator<Item = &'a SgpdBox> + Clone,
+) -> Option<i16> {
+    if t.media_type != MediaType::Audio {
+        return None;
+    }
+    let distance = |g: &SgpdBox| {
+        let e = g.entries.first()?;
+        Some(i16::from_be_bytes([*e.first()?, *e.get(1)?]))
+    };
+    [b"roll", b"prol"].iter().find_map(|ty| {
+        t.sgpd
+            .iter()
+            .chain(fragment_sgpd.clone())
+            .filter(|g| &g.grouping_type == *ty)
+            .find_map(distance)
+    })
 }
 
 /// Per-track gapless timing, in samples at each stream's reported
-/// `sample_rate` (`streams` is parallel to `tracks`). `iTunSMPB` counts
-/// frames at the `mp4a` entry's rate; when the stream reports a higher
-/// rate (HE-AAC with the core rate in the entry) the counts are scaled
-/// by that integer factor so they describe the decoder's output.
+/// `sample_rate` (`streams` and `media_totals` are parallel to
+/// `tracks`; a total is the track's decoded length in media ticks).
+/// `iTunSMPB` counts frames at the `mp4a` entry's rate; when the stream
+/// reports a higher rate (HE-AAC with the core rate in the entry) the
+/// counts are scaled by that integer factor so they describe the
+/// decoder's output. The precedence between carriages is documented on
+/// [`GaplessTiming`].
 fn gapless_timings(
     tracks: &[Track],
     streams: &[StreamInfo],
     metadata: &[(String, String)],
     movie_timescale: u32,
+    media_totals: &[u64],
+    roll_distances: &[Option<i16>],
 ) -> Vec<Option<GaplessTiming>> {
     let smpb = metadata
         .iter()
@@ -6795,41 +7268,88 @@ fn gapless_timings(
             }
             let entry_rate = t.sample_rate?;
             let rate = s.params.sample_rate.unwrap_or(entry_rate);
-            if let (Some((priming, remainder, valid)), true) = (smpb, Some(i) == first_audio) {
-                let factor = match (entry_rate, rate) {
-                    (e, o) if e > 0 && o > e && o.is_multiple_of(e) => u64::from(o / e),
-                    _ => 1,
-                };
-                return Some(GaplessTiming {
-                    priming: priming * factor,
-                    valid: valid * factor,
-                    remainder: remainder * factor,
-                    source: GaplessSource::ITunSmpb,
-                });
-            }
+            let factor = match (entry_rate, rate) {
+                (e, o) if e > 0 && o > e && o.is_multiple_of(e) => u64::from(o / e),
+                _ => 1,
+            };
             let rate = u64::from(rate);
             let scale = u64::from(t.timescale).max(1);
-            let roll = t.sgpd.iter().any(|g| &g.grouping_type == b"roll");
-            match t.elst.as_slice() {
-                [e] if roll && e.media_time >= 0 && movie_timescale > 0 => {
-                    let priming = e.media_time as u64 * rate / scale;
-                    let valid = e.segment_duration * rate / u64::from(movie_timescale);
-                    // Every packet holds a full frame: the last one's
-                    // unused tail is the remainder too.
-                    let packets: u64 = t.stts.iter().map(|&(n, _)| u64::from(n)).sum();
-                    let total = match t.stts.first() {
-                        Some(&(_, frame)) => packets * u64::from(frame),
-                        None => t.duration?,
-                    } * rate
-                        / scale;
-                    Some(GaplessTiming {
-                        priming,
-                        valid,
-                        remainder: total.saturating_sub(priming + valid),
-                        source: GaplessSource::EditList,
-                    })
+            let total = scale_count(media_totals.get(i).copied().unwrap_or(0), rate, scale);
+
+            // Carriage: iTunSMPB (first audio track only).
+            let from_item =
+                smpb.filter(|_| Some(i) == first_audio)
+                    .map(|(priming, remainder, valid)| {
+                        GaplessTiming::new(
+                            priming.saturating_mul(factor),
+                            valid.saturating_mul(factor),
+                            remainder.saturating_mul(factor),
+                            GaplessSource::ITunSmpb,
+                        )
+                    });
+
+            // Carriage: one media edit after any leading empty edits.
+            let signalled = roll_distances.get(i).copied().flatten().is_some();
+            let media_edits = {
+                let lead = t.elst.iter().take_while(|e| e.media_time == -1).count();
+                &t.elst[lead..]
+            };
+            // One movie-timescale tick, in output samples: the
+            // resolution of `segment_duration`.
+            let tick = if movie_timescale > 0 {
+                rate.div_ceil(u64::from(movie_timescale))
+            } else {
+                0
+            };
+            // (timing, open-ended)
+            let from_edit = match media_edits {
+                [e] if e.media_time >= 0 && (e.media_rate >> 16) == 1 && movie_timescale > 0 => {
+                    let priming = scale_count(e.media_time as u64, rate, scale);
+                    let open = e.segment_duration == 0;
+                    let valid = if open {
+                        total.saturating_sub(priming)
+                    } else {
+                        scale_count(e.segment_duration, rate, u64::from(movie_timescale))
+                    };
+                    let source = if signalled {
+                        GaplessSource::EditList
+                    } else {
+                        GaplessSource::EditListTrim
+                    };
+                    let remainder = total.saturating_sub(priming.saturating_add(valid));
+                    Some((GaplessTiming::new(priming, valid, remainder, source), open))
                 }
                 _ => None,
+            };
+            // A plain edit list is a carriage only when it trims.
+            let edit_trims = |e: &GaplessTiming| e.priming > 0 || e.remainder > tick;
+
+            match (from_item, from_edit) {
+                (None, None) => None,
+                (Some(item), None) => Some(item),
+                (None, Some((edit, _))) => (signalled || edit_trims(&edit)).then_some(edit),
+                (Some(item), Some((edit, open))) => {
+                    let agree = item.priming == edit.priming
+                        && (open || item.valid.abs_diff(edit.valid) <= tick);
+                    if agree {
+                        Some(item)
+                    } else if !signalled {
+                        Some(item.with_conflict(edit_trims(&edit)))
+                    } else {
+                        // Signalled edit list against a disagreeing
+                        // item: the edit list, unless only it overruns
+                        // the samples the track holds.
+                        let fits = |g: &GaplessTiming, slack: u64| {
+                            g.priming.saturating_add(g.valid) <= total.saturating_add(slack)
+                        };
+                        let pick = if !fits(&edit, tick) && fits(&item, 0) {
+                            item
+                        } else {
+                            edit
+                        };
+                        Some(pick.with_conflict(true))
+                    }
+                }
             }
         })
         .collect()
@@ -7050,20 +7570,20 @@ fn parse_mdia(body: &[u8], t: &mut Track, file_size: u64) -> Result<()> {
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             MDHD => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_mdhd(&b, t)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_mdhd(b, t)?;
             }
             ELNG => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_elng(&b, t);
+                let b = take_slice(&mut cur, psz)?;
+                parse_elng(b, t);
             }
             HDLR => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_hdlr(&b, t)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_hdlr(b, t)?;
             }
             MINF => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_minf(&b, t, file_size)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_minf(b, t, file_size)?;
             }
             _ => skip_cursor_bytes(&mut cur, psz),
         }
@@ -7092,6 +7612,7 @@ fn parse_mdhd(body: &[u8], t: &mut Track) -> Result<()> {
     };
     t.timescale = timescale;
     t.duration = Some(duration);
+    t.mdhd_version = version;
     t.mdhd_timestamps = read_header_timestamps(body, version);
     t.header.media_timescale = timescale;
     t.header.media_duration = duration;
@@ -7173,27 +7694,27 @@ fn parse_minf(body: &[u8], t: &mut Track, file_size: u64) -> Result<()> {
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             STBL => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_stbl(&sub, t, file_size)?;
+                let sub = take_slice(&mut cur, psz)?;
+                parse_stbl(sub, t, file_size)?;
             }
             VMHD => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
+                let sub = take_slice(&mut cur, psz)?;
                 // §12.1.2 fixes the quantity at exactly one; keep the
                 // first instance seen and ignore any stray duplicates.
                 if t.vmhd.is_none()
-                    && let Ok(v) = parse_vmhd(&sub)
+                    && let Ok(v) = parse_vmhd(sub)
                 {
                     t.vmhd = Some(v);
                 }
             }
             HMHD => {
-                let sub = read_bytes_vec(&mut cur, psz)?;
+                let sub = take_slice(&mut cur, psz)?;
                 // §12.4.2 marks exactly one media header mandatory inside
                 // `minf`; keep the first parseable `hmhd` and ignore stray
                 // duplicates. A malformed one is dropped (informational —
                 // the track still demuxes), so the walk never aborts.
                 if t.hmhd.is_none()
-                    && let Ok(h) = parse_hmhd(&sub)
+                    && let Ok(h) = parse_hmhd(sub)
                 {
                     t.hmhd = Some(h);
                 }
@@ -7207,8 +7728,8 @@ fn parse_minf(body: &[u8], t: &mut Track, file_size: u64) -> Result<()> {
                 // first parseable instance of each; a malformed child is
                 // dropped (informational — the track still demuxes) so the
                 // walk never aborts.
-                let sub = read_bytes_vec(&mut cur, psz)?;
-                parse_gmhd(&sub, t);
+                let sub = take_slice(&mut cur, psz)?;
+                parse_gmhd(sub, t);
             }
             DINF => {
                 // §8.7.1: DataInformationBox is a plain container whose
@@ -7218,9 +7739,9 @@ fn parse_minf(body: &[u8], t: &mut Track, file_size: u64) -> Result<()> {
                 // malformed `dref` is dropped (informational — the file
                 // still demuxes against the single-source default), so the
                 // dinf walk never aborts the surrounding `minf` parse.
-                let sub = read_bytes_vec(&mut cur, psz)?;
+                let sub = take_slice(&mut cur, psz)?;
                 if t.dref.is_none()
-                    && let Some(d) = parse_dinf(&sub)
+                    && let Some(d) = parse_dinf(sub)
                 {
                     t.dref = Some(d);
                 }
@@ -7848,28 +8369,28 @@ fn parse_stbl(body: &[u8], t: &mut Track, file_size: u64) -> Result<()> {
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let b = read_bytes_vec(&mut cur, psz)?;
+        let b = take_slice(&mut cur, psz)?;
         match hdr.fourcc {
-            STSD => parse_stsd(&b, t)?,
-            STTS => t.stts = parse_stts(&b)?,
-            STSC => t.stsc = parse_stsc(&b)?,
-            STSZ => t.stsz = parse_stsz(&b, file_size)?,
-            STZ2 => t.stsz = parse_stz2(&b)?,
-            STCO => t.chunk_offsets = parse_stco(&b)?,
-            CO64 => t.chunk_offsets = parse_co64(&b)?,
-            STSS => t.stss = parse_stss(&b)?,
-            STSH => t.stsh = parse_stsh(&b)?,
-            SDTP => t.sdtp = parse_sdtp(&b)?,
-            STDP => t.stdp = parse_stdp(&b)?,
-            PADB => t.padb = parse_padb(&b)?,
-            CTTS => t.ctts = parse_ctts(&b)?,
-            CSLG => t.cslg = Some(parse_cslg(&b)?),
-            SBGP => t.sbgp.push(parse_sbgp(&b)?),
-            SGPD => t.sgpd.push(parse_sgpd(&b)?),
-            CSGP => t.csgp.push(parse_csgp(&b)?),
-            SUBS => t.subs.push(parse_subs(&b)?),
-            SAIZ => t.saiz.push(parse_saiz(&b)?),
-            SAIO => t.saio.push(parse_saio(&b)?),
+            STSD => parse_stsd(b, t)?,
+            STTS => t.stts = parse_stts(b)?,
+            STSC => t.stsc = parse_stsc(b)?,
+            STSZ => t.stsz = parse_stsz(b, file_size)?,
+            STZ2 => t.stsz = SampleSizes::Table(parse_stz2(b)?),
+            STCO => t.chunk_offsets = parse_stco(b)?,
+            CO64 => t.chunk_offsets = parse_co64(b)?,
+            STSS => t.stss = parse_stss(b)?,
+            STSH => t.stsh = parse_stsh(b)?,
+            SDTP => t.sdtp = parse_sdtp(b)?,
+            STDP => t.stdp = parse_stdp(b)?,
+            PADB => t.padb = parse_padb(b)?,
+            CTTS => t.ctts = parse_ctts(b)?,
+            CSLG => t.cslg = Some(parse_cslg(b)?),
+            SBGP => t.sbgp.push(parse_sbgp(b)?),
+            SGPD => t.sgpd.push(parse_sgpd(b)?),
+            CSGP => t.csgp.push(parse_csgp(b)?),
+            SUBS => t.subs.push(parse_subs(b)?),
+            SAIZ => t.saiz.push(parse_saiz(b)?),
+            SAIO => t.saio.push(parse_saio(b)?),
             _ => {}
         }
     }
@@ -7916,7 +8437,7 @@ fn parse_stsd(body: &[u8], t: &mut Track) -> Result<()> {
             }
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let entry = read_bytes_vec(&mut cur, psz)?;
+        let entry = take_slice(&mut cur, psz)?;
         // §8.5.2.2 preamble: 6 reserved bytes then a 16-bit
         // data_reference_index. Entries shorter than 8 bytes are
         // malformed; record a zero index rather than failing the whole
@@ -7929,10 +8450,10 @@ fn parse_stsd(body: &[u8], t: &mut Track) -> Result<()> {
         t.stsd_entries.push(StsdEntry {
             format: hdr.fourcc,
             data_reference_index,
-            payload: entry.clone(),
+            payload: entry.to_vec(),
         });
         if i == 0 {
-            first_entry = Some((hdr, entry));
+            first_entry = Some((hdr, entry.to_vec()));
         }
     }
     let (hdr, entry) = match first_entry {
@@ -8037,9 +8558,9 @@ fn parse_sinf_for_original_format(entry: &[u8], media_type: MediaType) -> Result
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let body = read_bytes_vec(&mut cur, psz)?;
+        let body = take_slice(&mut cur, psz)?;
         if hdr.fourcc == SINF {
-            return parse_sinf_body(&body);
+            return parse_sinf_body(body);
         }
     }
     Ok(SinfUnwrap::empty())
@@ -8061,7 +8582,7 @@ fn parse_sinf_body(body: &[u8]) -> Result<SinfUnwrap> {
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let inner = read_bytes_vec(&mut cur, psz)?;
+        let inner = take_slice(&mut cur, psz)?;
         match hdr.fourcc {
             FRMA if inner.len() >= 4 => {
                 out.original_format = Some([inner[0], inner[1], inner[2], inner[3]]);
@@ -8080,7 +8601,7 @@ fn parse_sinf_body(body: &[u8]) -> Result<SinfUnwrap> {
                 // schi should not abort sinf parsing (it still has
                 // structural meaning via frma + schm), so each is
                 // swallowed independently and left `None` on error.
-                let children = walk_schi(&inner);
+                let children = walk_schi(inner);
                 out.tenc = children.tenc;
                 out.piff_tenc = children.piff_tenc;
                 out.stvi = children.stvi;
@@ -8353,7 +8874,7 @@ fn parse_audio_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
         _ => {}
     }
 
-    parse_audio_children(&entry[children_at..], t, &mut hints)?;
+    parse_audio_children(&entry[children_at..], t, &mut hints, 0)?;
     t.pcm = PcmLayout::for_entry(&t.codec_id_fourcc, t.sample_size_bits, &hints);
     Ok(())
 }
@@ -8368,8 +8889,14 @@ fn fix_legacy_pcm_sample_sizes(t: &mut Track) {
         return;
     };
     let frame = u32::from(t.channels.unwrap_or(1).max(1)) * u32::from(layout.bits.div_ceil(8));
-    if frame > 1 && !t.stsz.is_empty() && t.stsz.iter().all(|&s| s == 1) {
-        t.stsz.fill(frame);
+    match &mut t.stsz {
+        SampleSizes::Uniform { size, .. } if frame > 1 && *size == 1 => *size = frame,
+        SampleSizes::Table(sizes)
+            if frame > 1 && !sizes.is_empty() && sizes.iter().all(|&s| s == 1) =>
+        {
+            sizes.fill(frame);
+        }
+        _ => {}
     }
 }
 
@@ -8386,7 +8913,7 @@ struct PcmHints {
 
 /// Walk an audio sample entry's child boxes (and the boxes nested in a
 /// QuickTime `wave` decompression-parameters atom).
-fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints) -> Result<()> {
+fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints, depth: u32) -> Result<()> {
     let mut cur = std::io::Cursor::new(buf);
     let end = buf.len() as u64;
     while cur.position() + 8 <= end {
@@ -8399,7 +8926,7 @@ fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints) -> Resu
             break;
         }
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let body = read_bytes_vec(&mut cur, psz)?;
+        let body = take_slice(&mut cur, psz)?;
         match &hdr.fourcc {
             // ISO/IEC 23003-5 PCMConfig: FullBox + format_flags (bit 0
             // set = little-endian) + PCM_sample_size (bits).
@@ -8417,7 +8944,12 @@ fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints) -> Resu
             }
             // QuickTime `wave` (siDecompressionParam): nested atoms —
             // `frma`, `enda`, `esds`, … — then a terminator.
-            b"wave" => parse_audio_children(&body, t, hints)?,
+            //
+            // A `wave` holds leaf atoms; one found inside another is
+            // followed a few levels and then ignored, so a file made
+            // of `wave` headers nested to its full length (eight bytes
+            // a level) cannot run the stack out.
+            b"wave" if depth < MAX_WAVE_DEPTH => parse_audio_children(body, t, hints, depth + 1)?,
             // QuickTime `enda`: 16-bit flag, non-zero = little-endian
             // samples (for `in24` / `in32` / `fl32` / `fl64`).
             b"enda" if body.len() >= 2 => {
@@ -8428,24 +8960,13 @@ fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints) -> Resu
             b"dfLa" if body.len() > 4 => {
                 t.extradata = body[4..].to_vec();
             }
-            // Opus-in-MP4 dOps ("Encapsulation of Opus in ISO Base Media
-            // File Format" §4.3.2): OpusHead (RFC 7845 §5.1) without its
-            // magic, version 0, and its numbers big-endian. Rebuild the
-            // OpusHead a decoder reads: magic, version 1, and the pre-skip,
-            // input rate and output gain little-endian; the channel mapping
-            // that follows is the same bytes. FFmpeg's `mov_read_dops` does
-            // the same and refuses other dOps versions.
-            b"dOps" if body.len() >= 11 && body[0] == 0 => {
-                let mut oh = Vec::with_capacity(body.len() + 8);
-                oh.extend_from_slice(b"OpusHead");
-                oh.extend_from_slice(&[1, body[1]]);
-                oh.extend_from_slice(&u16::from_be_bytes([body[2], body[3]]).to_le_bytes());
-                oh.extend_from_slice(
-                    &u32::from_be_bytes([body[4], body[5], body[6], body[7]]).to_le_bytes(),
-                );
-                oh.extend_from_slice(&u16::from_be_bytes([body[8], body[9]]).to_le_bytes());
-                oh.extend_from_slice(&body[10..]);
-                t.extradata = oh;
+            // OpusSpecificBox: the identification header's fields in
+            // big-endian order, without the magic. Rebuilt into the
+            // RFC 7845 §5.1 header every Opus consumer parses.
+            b"dOps" if body.first() == Some(&0) => {
+                if let Some(head) = crate::sample_entries::opus_head_from_dops(body) {
+                    t.extradata = head;
+                }
             }
             // ES Descriptor box for MPEG-4 audio (mp4a): strip the nested
             // descriptor wrappers and hand the DecoderSpecificInfo (the AAC
@@ -8473,12 +8994,12 @@ fn parse_audio_children(buf: &[u8], t: &mut Track, hints: &mut PcmHints) -> Resu
             // care about `fscod`/`bsid`/`acmod`/`lfeon`/etc. can parse
             // it themselves. For decoders that don't need it the bytes
             // are harmless extra context.
-            b"dac3" | b"dec3" => t.extradata = body,
+            b"dac3" | b"dec3" => t.extradata = body.to_vec(),
             // BitRateBox (ISO/IEC 14496-12 §8.5.2) — optional, at the end
             // of any sample entry including audio. First wins; short body
             // dropped (informational).
             b"btrt" if t.btrt.is_none() => {
-                if let Some(rec) = parse_btrt(&body) {
+                if let Some(rec) = parse_btrt(body) {
                     t.btrt = Some(rec);
                 }
             }
@@ -8531,13 +9052,18 @@ impl PcmLayout {
             // signed integers, 8 or 16 bits (`samplesize`).
             b"sowt" => int(sample_size.unwrap_or(16), false),
             b"twos" => int(sample_size.unwrap_or(16), true),
-            // QuickTime `raw `: 8-bit offset-binary (unsigned).
-            b"raw " if sample_size.unwrap_or(8) == 8 => PcmLayout {
+            // QuickTime `raw `: 8-bit offset-binary (unsigned). `NONE`
+            // and an all-zero format "should not be used, but may be
+            // found in some files" and mean `raw ` or `twos` by the
+            // sample size (QuickTime File Format, sound "Format"
+            // table).
+            b"raw " | b"NONE" | [0, 0, 0, 0] if sample_size.unwrap_or(8) == 8 => PcmLayout {
                 bits: 8,
                 float: false,
                 signed: false,
                 big_endian: false,
             },
+            b"NONE" | [0, 0, 0, 0] if sample_size == Some(16) => int(16, true),
             // QuickTime `in24` / `in32` / `fl32` / `fl64`: big-endian
             // unless an `enda` atom says little-endian.
             b"in24" => int(24, !qt_le),
@@ -8776,21 +9302,21 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             None => break,
         };
         let psz = hdr.payload_size().unwrap_or(0) as usize;
-        let body = read_bytes_vec(&mut cur, psz)?;
+        let body = take_slice(&mut cur, psz)?;
         match &hdr.fourcc {
             // AVCConfigurationRecord (ISO/IEC 14496-15 §5.3.3) — for
             // h264, our decoder consumes this verbatim.
-            b"avcC" => t.extradata = body,
+            b"avcC" => t.extradata = body.to_vec(),
             // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 §8.3.3).
-            b"hvcC" => t.extradata = body,
+            b"hvcC" => t.extradata = body.to_vec(),
             // AV1CodecConfigurationRecord — av1C box per the AV1 ISOBMFF spec.
-            b"av1C" => t.extradata = body,
+            b"av1C" => t.extradata = body.to_vec(),
             // VPCodecConfigurationRecord — vpcC box for VP8 / VP9.
-            b"vpcC" => t.extradata = body,
+            b"vpcC" => t.extradata = body.to_vec(),
             // H.263 decoder configuration (`d263`, the 3GPP MP4 packaging's
             // config child inside an `s263` entry). Kept verbatim as opaque
             // extradata — the muxer's `h263_entry` re-emits it byte-exact.
-            b"d263" => t.extradata = body,
+            b"d263" => t.extradata = body.to_vec(),
             // esds for `mp4v` sample entries. Same shape as the audio variant.
             // We keep the DSI (MPEG-4 VOL header for Part 2, etc.) as
             // extradata and remember the OTI so `from_sample_entry_with_oti`
@@ -8810,7 +9336,7 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             // wins; a malformed (short) body is dropped (informational —
             // it never aborts the open).
             b"amve" if t.amve.is_none() => {
-                if let Some(rec) = parse_amve(&body) {
+                if let Some(rec) = parse_amve(body) {
                     t.amve = Some(rec);
                 }
             }
@@ -8820,7 +9346,7 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             // First one on the active entry wins; a short body is dropped
             // (informational — it never aborts the open).
             b"btrt" if t.btrt.is_none() => {
-                if let Some(rec) = parse_btrt(&body) {
+                if let Some(rec) = parse_btrt(body) {
                     t.btrt = Some(rec);
                 }
             }
@@ -8828,21 +9354,21 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             // preamble), 8-byte body (hSpacing / vSpacing). First one on
             // the active entry wins; a short body is dropped.
             b"pasp" if t.pasp.is_none() => {
-                if let Some(rec) = parse_pasp(&body) {
+                if let Some(rec) = parse_pasp(body) {
                     t.pasp = Some(rec);
                 }
             }
             // CleanApertureBox (§12.1.4) — a plain Box, 32-byte body of
             // four (N, D) fractions. First one wins; short body dropped.
             b"clap" if t.clap.is_none() => {
-                if let Some(rec) = parse_clap(&body) {
+                if let Some(rec) = parse_clap(body) {
                     t.clap = Some(rec);
                 }
             }
             // ColourInformationBox (§12.1.5) — a plain Box; the spec
             // allows several (most-accurate first), the first wins here.
             b"colr" if t.colr.is_none() => {
-                if let Some(rec) = parse_colr(&body) {
+                if let Some(rec) = parse_colr(body) {
                     t.colr = Some(rec);
                 }
             }
@@ -8856,7 +9382,7 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             // (handled before `parse_sample_entry`) already populated
             // `t.stvi` for protected entries — first one wins.
             b"sinf" if t.stvi.is_none() => {
-                if let Ok(unwrap) = parse_sinf_body(&body) {
+                if let Ok(unwrap) = parse_sinf_body(body) {
                     t.stvi = unwrap.stvi;
                 }
             }
@@ -9073,7 +9599,7 @@ fn parse_stsc(body: &[u8]) -> Result<Vec<(u32, u32, u32)>> {
     Ok(out)
 }
 
-fn parse_stsz(body: &[u8], file_size: u64) -> Result<Vec<u32>> {
+fn parse_stsz(body: &[u8], file_size: u64) -> Result<SampleSizes> {
     if body.len() < 12 {
         return Err(Error::invalid("MP4: stsz too short"));
     }
@@ -9090,7 +9616,10 @@ fn parse_stsz(body: &[u8], file_size: u64) -> Result<Vec<u32>> {
                 "MP4: stsz constant-size sample_count exceeds what the file can back",
             ));
         }
-        return Ok(vec![uniform; count]);
+        return Ok(SampleSizes::Uniform {
+            size: uniform,
+            count: count as u32,
+        });
     }
     // Per-sample shape: one u32 per sample — cap the reservation at
     // what the table bytes can back (the loop still reports precise
@@ -9109,7 +9638,7 @@ fn parse_stsz(body: &[u8], file_size: u64) -> Result<Vec<u32>> {
         ]));
         off += 4;
     }
-    Ok(out)
+    Ok(SampleSizes::Table(out))
 }
 
 fn parse_stz2(body: &[u8]) -> Result<Vec<u32>> {
@@ -10595,6 +11124,10 @@ fn parse_moof(
     // the identical deferred treatment.
     let mut pending_pssh_bodies: Vec<Vec<u8>> = Vec::new();
     let mut pending_piff_pssh_bodies: Vec<Vec<u8>> = Vec::new();
+    // §8.8.7.1 — end of the data the preceding track fragment of this
+    // movie fragment defined: the implicit base of a `traf` that has
+    // neither an explicit base nor `default-base-is-moof`.
+    let mut prev_traf_data_end: Option<u64> = None;
     while cur.position() < end {
         let hdr = match read_box_header(&mut cur)? {
             Some(h) => h,
@@ -10617,6 +11150,7 @@ fn parse_moof(
                 parse_traf(
                     &body,
                     moof.moof_start,
+                    &mut prev_traf_data_end,
                     tracks,
                     samples,
                     next_dts,
@@ -10638,7 +11172,7 @@ fn parse_moof(
                 // moov-level recovery policy and matches the spec's
                 // opaque-SystemID treatment.
                 let body = read_bytes_vec(&mut cur, psz)?;
-                pending_pssh_bodies.push(body);
+                pending_pssh_bodies.push(body.to_vec());
             }
             // PIFF legacy `uuid` boxes at moof level: the pre-CENC
             // ProtectionSystemSpecificHeaderBox (PIFF places it in
@@ -10648,7 +11182,7 @@ fn parse_moof(
             UUID => {
                 let body = read_bytes_vec(&mut cur, psz)?;
                 if body.len() >= 16 && body[..16] == PIFF_PSSH_USERTYPE {
-                    pending_piff_pssh_bodies.push(body);
+                    pending_piff_pssh_bodies.push(body.to_vec());
                 }
             }
             _ => skip_cursor_bytes(&mut cur, psz),
@@ -10680,15 +11214,11 @@ struct TrafState {
     track_idx: usize,
     /// `tfhd.flags` — selects which optional fields are present.
     tfhd_flags: u32,
-    /// Effective base offset for `trun` entries that have no explicit
-    /// per-sample offset. Built from `tfhd.base_data_offset` when
-    /// present, or the start of the containing `moof` when the
-    /// `default-base-is-moof` flag (0x020000) is set, or — failing
-    /// both — the start of the first `mdat` after this `moof`. The
-    /// last fall-back is rare in practice; we approximate it by
-    /// using the moof start, which matches every fragment in our
-    /// test corpus and the §8.8.7.1 spec text "either the first byte
-    /// of the enclosing Movie Fragment Box".
+    /// Base of the `trun` data offsets (§8.8.7.1): the explicit
+    /// `tfhd.base_data_offset`; else the first byte of the enclosing
+    /// `moof` when `default-base-is-moof` is set or this is the first
+    /// traf of the movie fragment; else the end of the data the
+    /// preceding traf defined.
     base_data_offset: u64,
     /// Per-track defaults from `tfhd`, falling back to `trex`.
     default_sample_duration: u32,
@@ -10717,11 +11247,9 @@ const TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT: u32 = 0x000020;
 /// are no samples, and per §8.8.8.1 "If the duration-is-empty flag is
 /// set in the tf_flags, there are no track runs".
 const TFHD_DURATION_IS_EMPTY: u32 = 0x010000;
-// `default-base-is-moof` (0x020000) is implicit in our base resolution:
-// when no explicit `base_data_offset` is present we already use
-// `moof_start`, which matches both the 0x020000 semantic and the
-// "first byte of the enclosing Movie Fragment Box" spec fall-back.
-#[allow(dead_code)]
+/// `default-base-is-moof` (§8.8.7.1, 0x020000): without an explicit
+/// `base_data_offset`, every traf of the movie fragment is anchored at
+/// the first byte of the enclosing `moof`.
 const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x020000;
 
 /// `trun` flag bits (ISO/IEC 14496-12 §8.8.8.1).
@@ -10865,6 +11393,7 @@ pub fn parse_sample_flags(raw: u32) -> SampleFlags {
 fn parse_traf(
     body: &[u8],
     moof_start: u64,
+    prev_traf_data_end: &mut Option<u64>,
     tracks: &[Track],
     samples: &mut Vec<SampleRef>,
     next_dts: &mut [i64],
@@ -10910,19 +11439,19 @@ fn parse_traf(
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             TFHD => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                parse_tfhd(&b, moof_start, tracks, &mut state)?;
+                let b = take_slice(&mut cur, psz)?;
+                parse_tfhd(b, moof_start, *prev_traf_data_end, tracks, &mut state)?;
                 tfhd_seen = true;
             }
             TFDT => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                state.base_media_decode_time = Some(parse_tfdt(&b)?);
+                let b = take_slice(&mut cur, psz)?;
+                state.base_media_decode_time = Some(parse_tfdt(b)?);
             }
             // §7.2 senc — keep the bytes; we need the track's tenc
             // first (via state.track_idx, populated by tfhd) before we
             // can interpret the per-sample IV width.
             SENC => {
-                senc_body = Some(read_bytes_vec(&mut cur, psz)?);
+                senc_body = Some(take_slice(&mut cur, psz)?.to_vec());
             }
             // PIFF legacy `uuid` boxes inside `traf`: the pre-CENC
             // SampleEncryptionBox is the only encryption usertype
@@ -10930,7 +11459,7 @@ fn parse_traf(
             // post-tfhd parse; unknown usertypes (e.g. the Smooth
             // Streaming tfxd/tfrf fragment-timing boxes) are skipped.
             UUID => {
-                let b = read_bytes_vec(&mut cur, psz)?;
+                let b = take_slice(&mut cur, psz)?;
                 if b.len() >= 16 && b[..16] == PIFF_SENC_USERTYPE {
                     piff_senc_body = Some(b[16..].to_vec());
                 }
@@ -10943,8 +11472,8 @@ fn parse_traf(
             // `senc` alternative (per §8.8.14: in a `traf`, `saio`
             // offsets are relative to `tfhd.base_data_offset`).
             SAIZ => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                let sb = parse_saiz(&b)?;
+                let b = take_slice(&mut cur, psz)?;
+                let sb = parse_saiz(b)?;
                 frag_saiz.push(TrafSaiz {
                     aux_info_type: sb.aux_info_type,
                     aux_info_type_parameter: sb.aux_info_type_parameter,
@@ -10954,8 +11483,8 @@ fn parse_traf(
                 });
             }
             SAIO => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                let sb = parse_saio(&b)?;
+                let b = take_slice(&mut cur, psz)?;
+                let sb = parse_saio(b)?;
                 frag_saio.push(TrafSaio {
                     version: sb.version,
                     aux_info_type: sb.aux_info_type,
@@ -10967,20 +11496,20 @@ fn parse_traf(
             // boxes. A malformed box is dropped (the fragment's samples
             // are still usable); a well-formed one is preserved verbatim.
             SGPD => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(g) = parse_sgpd(&b) {
+                let b = take_slice(&mut cur, psz)?;
+                if let Ok(g) = parse_sgpd(b) {
                     frag_sgpd.push(g);
                 }
             }
             SBGP => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(g) = parse_sbgp(&b) {
+                let b = take_slice(&mut cur, psz)?;
+                if let Ok(g) = parse_sbgp(b) {
                     frag_sbgp.push(g);
                 }
             }
             CSGP => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Ok(g) = parse_csgp(&b) {
+                let b = take_slice(&mut cur, psz)?;
+                if let Ok(g) = parse_csgp(b) {
                     frag_csgp.push(g);
                 }
             }
@@ -11133,8 +11662,8 @@ fn parse_traf(
             skip_cursor_bytes(&mut cur, psz);
             continue;
         }
-        let b = read_bytes_vec(&mut cur, psz)?;
-        let parsed = parse_trun(&b, sample_budget)?;
+        let b = take_slice(&mut cur, psz)?;
+        let parsed = parse_trun(b, sample_budget)?;
 
         // Resolve the run's starting data offset:
         // * explicit data_offset present → relative to base_data_offset
@@ -11175,24 +11704,20 @@ fn parse_traf(
             // discard semantics as the moov sample-table path (the
             // elst lives in the moov and spans the fragments).
             let media_cts = frag_dts.saturating_add(cts_off);
-            let (elst_delta, presented) = track.elst_timeline.delta_for_cts(media_cts);
-            let dts_v = frag_dts.saturating_add(elst_delta);
-            let cts_v = media_cts.saturating_add(elst_delta);
+            let (elst_delta, presented) = track.elst_timeline.delta_for_span(media_cts, dur);
 
             samples.push(SampleRef {
                 track_idx: state.track_idx as u32,
                 offset: sample_off,
                 size,
-                pts: cts_v,
-                dts: dts_v,
-                duration: dur,
+                edit_shift: elst_delta,
+                // Both come from 32-bit `trun` / `tfhd` / `trex` fields.
+                duration: dur as u32,
                 keyframe,
                 discard: !presented,
                 sdi: state.sample_description_index,
-                trim_skip: 0,
-                trim_discard: 0,
                 media_dts: frag_dts,
-                cts_offset: cts_off,
+                cts_offset: cts_off as i32,
                 seq: samples.len() as u64,
             });
 
@@ -11203,6 +11728,7 @@ fn parse_traf(
     }
 
     next_dts[state.track_idx] = frag_dts;
+    *prev_traf_data_end = Some(next_data_offset_within_traf);
     Ok(())
 }
 
@@ -11211,7 +11737,13 @@ fn parse_traf(
 /// Layout: FullBox header (4 bytes) + track_ID (u32). Then optional
 /// fields gated by the flag bits in the lower 24 bits of the FullBox
 /// header (in the order they appear in the spec table).
-fn parse_tfhd(body: &[u8], moof_start: u64, tracks: &[Track], state: &mut TrafState) -> Result<()> {
+fn parse_tfhd(
+    body: &[u8],
+    moof_start: u64,
+    prev_traf_data_end: Option<u64>,
+    tracks: &[Track],
+    state: &mut TrafState,
+) -> Result<()> {
     if body.len() < 8 {
         return Err(Error::invalid("MP4: tfhd too short"));
     }
@@ -11298,16 +11830,18 @@ fn parse_tfhd(body: &[u8], moof_start: u64, tracks: &[Track], state: &mut TrafSt
         // off += 4; // last optional, no further reads
     }
 
-    // Resolve effective base_data_offset:
-    // 1. explicit base_data_offset wins.
-    // 2. otherwise, default-base-is-moof flag (0x020000) → moof_start.
-    // 3. otherwise, per spec the "first byte of the enclosing Movie
-    //    Fragment Box" — same as moof_start. (Spec actually says
-    //    "first byte of the enclosing Movie Fragment Box" for the
-    //    *first* traf in the moof, and "end of the previous traf's
-    //    data" for subsequent ones, but every real fragmented file we
-    //    care about either sets explicit base or default-base-is-moof.)
-    state.base_data_offset = explicit_base.unwrap_or(moof_start);
+    // Resolve the effective base data offset (§8.8.7.1):
+    // 1. an explicit `base_data_offset` wins;
+    // 2. else `default-base-is-moof` anchors every traf at the first
+    //    byte of the enclosing `moof`;
+    // 3. else the first traf of the movie fragment is anchored at the
+    //    `moof` start, and each later one at "the end of the data
+    //    defined by the preceding track fragment".
+    state.base_data_offset = match explicit_base {
+        Some(base) => base,
+        None if flags & TFHD_DEFAULT_BASE_IS_MOOF != 0 => moof_start,
+        None => prev_traf_data_end.unwrap_or(moof_start),
+    };
 
     Ok(())
 }
@@ -12124,8 +12658,8 @@ fn parse_mfra(body: &[u8], out: &mut Vec<TfraRecord>, mfro_size: &mut Option<u32
         let psz = hdr.payload_size().unwrap_or(0) as usize;
         match hdr.fourcc {
             TFRA => {
-                let b = read_bytes_vec(&mut cur, psz)?;
-                if let Some(r) = parse_tfra(&b)? {
+                let b = take_slice(&mut cur, psz)?;
+                if let Some(r) = parse_tfra(b)? {
                     out.push(r);
                 }
             }
@@ -12136,7 +12670,7 @@ fn parse_mfra(body: &[u8], out: &mut Vec<TfraRecord>, mfro_size: &mut Option<u32
                 // player locating the mfra from the last 16 bytes of
                 // the file depends on it being right — capture the
                 // declared value so it can be surfaced and checked.
-                let b = read_bytes_vec(&mut cur, psz)?;
+                let b = take_slice(&mut cur, psz)?;
                 if b.len() >= 8 && mfro_size.is_none() {
                     *mfro_size = Some(u32::from_be_bytes([b[4], b[5], b[6], b[7]]));
                 }
@@ -12249,20 +12783,80 @@ fn read_var_u32(buf: &[u8]) -> u32 {
 
 // --- Sample-table expansion ----------------------------------------------
 
+/// The sample sizes of a track (§8.7.3): one size for every sample, or
+/// a table. The constant form is kept as the two numbers the box holds
+/// — an hour of uncompressed audio counts one "sample" per audio frame.
+#[derive(Clone, Debug)]
+enum SampleSizes {
+    Uniform { size: u32, count: u32 },
+    Table(Vec<u32>),
+}
+
+impl Default for SampleSizes {
+    fn default() -> Self {
+        SampleSizes::Table(Vec::new())
+    }
+}
+
+impl From<Vec<u32>> for SampleSizes {
+    fn from(sizes: Vec<u32>) -> Self {
+        SampleSizes::Table(sizes)
+    }
+}
+
+impl SampleSizes {
+    fn len(&self) -> usize {
+        match self {
+            SampleSizes::Uniform { count, .. } => *count as usize,
+            SampleSizes::Table(sizes) => sizes.len(),
+        }
+    }
+
+    /// Size of sample `i` (0-based), which must be below [`Self::len`].
+    fn get(&self, i: usize) -> u32 {
+        match self {
+            SampleSizes::Uniform { size, .. } => *size,
+            SampleSizes::Table(sizes) => sizes[i],
+        }
+    }
+
+    /// The one size every sample has, when the box states it that way.
+    fn uniform(&self) -> Option<u32> {
+        match self {
+            SampleSizes::Uniform { size, .. } => Some(*size),
+            SampleSizes::Table(_) => None,
+        }
+    }
+}
+
+/// One sample (or, for uncompressed audio, one packet of audio frames)
+/// of the movie: 56 bytes. Presentation times are derived — the decode
+/// time on the media timeline plus the constant the covering edit
+/// contributes (§8.6.6), plus the composition offset (§8.6.1.3).
 #[derive(Clone, Copy, Debug)]
 struct SampleRef {
-    track_idx: u32,
     offset: u64,
+    /// Decoding time on the media timeline, before the edit list
+    /// (§8.6.1.2).
+    media_dts: i64,
+    /// What the edit list adds to this sample's media times to place
+    /// them on the presentation timeline.
+    edit_shift: i64,
+    /// Order of expansion: a track's samples in decode order (the
+    /// sample table, then its fragments in file order).
+    seq: u64,
     size: u32,
-    /// Composition-time stamp (CTS), media timescale. Equals DTS for
-    /// streams without a `ctts` box (e.g. audio, intra-only video);
-    /// otherwise CTS = DTS + ctts_offset, see ISO/IEC 14496-12 §8.6.1.3.
-    pts: i64,
-    /// Decoding-time stamp, media timescale. Carried separately so the
-    /// packet can advertise both — the codec consumes the buffer in
-    /// decode order (`dts`) and the player paces presentation by `pts`.
-    dts: i64,
-    duration: i64,
+    /// Sample delta (`stts` / `trun` fields are 32 bits).
+    duration: u32,
+    /// Composition offset (`ctts` / `trun`, 32 bits signed).
+    cts_offset: i32,
+    /// 1-based `sample_description_index` naming the `stsd` entry this
+    /// sample decodes against — from the covering `stsc` entry
+    /// (§8.7.4) for moov-resident samples, or `tfhd` / `trex`
+    /// (§8.8.7) for fragment samples. Decode always uses entry [0];
+    /// this is surfaced so callers can detect a mid-stream switch.
+    sdi: u32,
+    track_idx: u32,
     keyframe: bool,
     /// True when the §8.6.6 edit list never presents this sample's
     /// composition time (decode pre-roll before the first edit
@@ -12271,157 +12865,330 @@ struct SampleRef {
     /// be a reference frame / priming input) but its output is not
     /// shown.
     discard: bool,
-    /// 1-based `sample_description_index` naming the `stsd` entry this
-    /// sample decodes against — from the covering `stsc` entry
-    /// (§8.7.4) for moov-resident samples, or `tfhd` / `trex`
-    /// (§8.8.7) for fragment samples. Decode always uses entry [0];
-    /// this is surfaced so callers can detect a mid-stream switch.
-    sdi: u32,
-    /// Decoded samples (media timescale) this audio packet's decoder
-    /// output starts with that are encoder delay, and ends with that are
-    /// padding: `PacketMetadata::audio_trim` (see `audio_trim`).
-    trim_skip: u32,
-    trim_discard: u32,
-    /// Decoding time and composition offset on the media timeline,
-    /// before the edit list (§8.6.1.2 / §8.6.1.3), for
-    /// [`Mp4Demuxer::samples`].
-    media_dts: i64,
-    cts_offset: i64,
-    /// Order of expansion: a track's samples in decode order (the
-    /// sample table, then its fragments in file order).
-    seq: u64,
 }
 
-fn expand_samples(t: &Track, track_idx: u32, out: &mut Vec<SampleRef>) -> Result<()> {
-    if t.stsz.is_empty() {
-        return Ok(());
-    }
-    let n_samples = t.stsz.len();
-
-    // Build per-sample DTS by scanning stts (cumulative).
-    // ISO/IEC 14496-12 §8.6.1.2 — stts maps decoding-order index to
-    // a per-sample delta in the media timescale, so the running sum
-    // is the sample's DTS.
-    let mut pts = Vec::with_capacity(n_samples);
-    {
-        let mut i = 0;
-        let mut t_accum: i64 = 0;
-        for &(count, delta) in &t.stts {
-            for _ in 0..count {
-                if i >= n_samples {
-                    break;
-                }
-                pts.push((t_accum, delta as i64));
-                t_accum += delta as i64;
-                i += 1;
-            }
-        }
-        while pts.len() < n_samples {
-            pts.push((t_accum, 0));
-        }
+impl SampleRef {
+    /// Decoding time stamp on the presentation timeline.
+    fn dts(&self) -> i64 {
+        self.media_dts.saturating_add(self.edit_shift)
     }
 
-    // Apply ctts (§8.6.1.3) to convert DTS → CTS. Without this the
-    // packets we hand the codec carry DTS as `pts`, and any codec
-    // that reorders for display (B-frames in H.264 / H.265 / AV1)
-    // emits frames in display order with decode-time pts attached
-    // — i.e. monotonic-decreasing pts at every B-frame boundary.
-    // The CTS is what downstream pacing wants.
-    let mut cts_offsets: Vec<i64> = vec![0; n_samples];
-    if !t.ctts.is_empty() {
-        let mut i = 0usize;
-        for &(count, off) in &t.ctts {
-            for _ in 0..count {
-                if i >= n_samples {
-                    break;
-                }
-                cts_offsets[i] = off as i64;
-                i += 1;
-            }
+    /// Composition time stamp on the presentation timeline: equal to
+    /// the DTS for streams without composition offsets (audio,
+    /// intra-only video), else DTS + offset (§8.6.1.3).
+    fn pts(&self) -> i64 {
+        self.media_dts
+            .saturating_add(i64::from(self.cts_offset))
+            .saturating_add(self.edit_shift)
+    }
+
+    fn duration(&self) -> i64 {
+        i64::from(self.duration)
+    }
+}
+
+/// How deep `wave` atoms nested in one another are followed.
+const MAX_WAVE_DEPTH: u32 = 4;
+
+/// A cursor over a run-length table (`stts` / `ctts`): yields one value
+/// per sample, and `None` once the runs are exhausted. It holds a
+/// position, not the table, so a walk can be kept between calls.
+#[derive(Clone, Copy, Debug)]
+struct RunCursor<T: Copy> {
+    /// Index of the next run to open.
+    run: usize,
+    /// Entries left in the open run.
+    left: u32,
+    value: Option<T>,
+}
+
+impl<T: Copy> RunCursor<T> {
+    fn new() -> Self {
+        Self {
+            run: 0,
+            left: 0,
+            value: None,
         }
     }
 
-    // Determine which chunk each sample belongs to using stsc.
-    // stsc is run-length: each entry says "starting at first_chunk, every
-    // chunk has `samples_per_chunk` samples" until the next entry's first_chunk.
-    // We need to know, for each sample, (chunk_index, index_within_chunk).
-    //
-    // Defensive: clamp `samples_per_chunk` to `n_samples` per entry so a
-    // malicious file claiming `spc = u32::MAX` doesn't burn CPU spinning
-    // an inner `for 0..spc` loop that the `sample_i >= n_samples` break
-    // inside it would otherwise terminate only after ~4 billion iterations.
-    // With the clamp the inner loop walks at most `n_samples` iterations
-    // per stsc entry, matching what any well-formed file already does.
-    let mut chunk_of_sample = Vec::with_capacity(n_samples);
-    let mut sample_within_chunk = Vec::with_capacity(n_samples);
-    // §8.7.4: each stsc run also names the 1-based stsd entry its
-    // samples decode against; carried per sample so callers can detect
-    // a mid-stream sample-description switch.
-    let mut sdi_of_sample: Vec<u32> = Vec::with_capacity(n_samples);
-    {
-        let mut sample_i = 0;
-        let mut chunk_i = 1u32;
-        let n_samples_u32 = u32::try_from(n_samples).unwrap_or(u32::MAX);
-        for entry_i in 0..t.stsc.len() {
-            let (fc, spc, sdi) = t.stsc[entry_i];
-            let next_fc = t
-                .stsc
-                .get(entry_i + 1)
-                .map(|e| e.0)
-                .unwrap_or(t.chunk_offsets.len() as u32 + 1);
-            let spc_clamped = spc.min(n_samples_u32);
-            // `next_fc - fc` runs of `spc` samples each.
-            let mut ch = chunk_i.max(fc);
-            while ch < next_fc && sample_i < n_samples {
-                for s_in_ch in 0..spc_clamped {
-                    if sample_i >= n_samples {
-                        break;
+    fn next(&mut self, runs: &[(u32, T)]) -> Option<T> {
+        while self.left == 0 {
+            let &(count, value) = runs.get(self.run)?;
+            self.run += 1;
+            self.left = count;
+            self.value = Some(value);
+        }
+        self.left -= 1;
+        self.value
+    }
+
+    /// Consume up to `max` more entries of the run the last
+    /// [`Self::next`] value came from; returns how many.
+    fn take_same(&mut self, max: u32) -> u32 {
+        let k = max.min(self.left);
+        self.left -= k;
+        k
+    }
+}
+
+/// Membership test for the 1-based sync-sample numbers of an `stss`,
+/// queried with ascending sample numbers. A table in ascending order
+/// (§8.6.2.2 requires it) is walked with a cursor; any other order
+/// falls back to a hash set.
+#[derive(Clone, Debug)]
+enum SyncCursor {
+    /// No `stss`: every sample is a sync sample.
+    All,
+    /// Index of the first table entry not yet passed.
+    Ascending(usize),
+    Set(std::collections::HashSet<u32>),
+}
+
+impl SyncCursor {
+    fn new(stss: &[u32]) -> Self {
+        if stss.is_empty() {
+            SyncCursor::All
+        } else if stss.is_sorted() {
+            SyncCursor::Ascending(0)
+        } else {
+            SyncCursor::Set(stss.iter().copied().collect())
+        }
+    }
+
+    fn is_sync(&mut self, stss: &[u32], one_based: u32) -> bool {
+        match self {
+            SyncCursor::All => true,
+            SyncCursor::Set(set) => set.contains(&one_based),
+            SyncCursor::Ascending(at) => {
+                while let Some(&h) = stss.get(*at) {
+                    if h >= one_based {
+                        return h == one_based;
                     }
-                    chunk_of_sample.push(ch);
-                    sample_within_chunk.push(s_in_ch);
-                    sdi_of_sample.push(sdi);
-                    sample_i += 1;
+                    *at += 1;
                 }
-                ch += 1;
+                false
             }
-            chunk_i = ch;
         }
-        // Fallback: if stsc didn't cover all samples, place the remainder in
-        // the last chunk. (Invalid files — but don't crash.)
-        while sample_within_chunk.len() < n_samples {
-            chunk_of_sample.push(*chunk_of_sample.last().unwrap_or(&1));
-            sample_within_chunk.push(0);
-            sdi_of_sample.push(*sdi_of_sample.last().unwrap_or(&1));
+    }
+}
+
+/// A pull walk over one track's sample tables: one [`SampleRef`] per
+/// sample, in decode order. The time-to-sample and composition-offset
+/// runs (§8.6.1.2 / §8.6.1.3), the sync table (§8.6.2) and the
+/// sample-to-chunk runs (§8.7.4) are each followed by a cursor, and a
+/// sample's file offset is its chunk's offset plus the running size of
+/// the samples before it in that chunk. Nothing is allocated per
+/// sample, and the work is bounded by the number of sample sizes the
+/// file actually backs, whatever counts the run-length tables claim.
+///
+/// [`Self::peek_offset`] resolves where the next sample lies (so
+/// several tracks can be merged in file order as they are walked);
+/// [`Self::emit`] then produces it.
+#[derive(Clone, Debug)]
+struct SampleWalk {
+    track_idx: u32,
+    /// Sample count (the length of the size table), also clamped to
+    /// 32 bits for the `samples_per_chunk` clamp.
+    n: usize,
+    n_u32: u32,
+    stts: RunCursor<u32>,
+    ctts: RunCursor<i32>,
+    sync: SyncCursor,
+    /// Running decode time (the sum of the deltas so far).
+    media_dts: i64,
+    /// Index of the next sample.
+    i: usize,
+    /// `stsc` entry being walked, and whether `chunk` has been set up
+    /// for it.
+    entry: usize,
+    entered: bool,
+    /// Next chunk number to open within the entry; `chunk_wrapped`
+    /// once it has passed `u32::MAX`.
+    chunk: u32,
+    chunk_wrapped: bool,
+    /// Chunk number carried from one entry to the next.
+    next_chunk: u32,
+    /// Samples left in the open chunk.
+    left: u32,
+    /// File offset and sample description index of the next sample.
+    offset: u64,
+    sdi: u32,
+    /// (chunk, sample_description_index) of the last chunk opened.
+    last_placed: Option<(usize, u32)>,
+    /// Offset every sample the `stsc` runs did not cover is given.
+    leftover_at: Option<u64>,
+    /// Most table samples one packet takes: 1, or
+    /// [`PCM_FRAMES_PER_PACKET`] for uncompressed audio.
+    group: u32,
+}
+
+/// Uncompressed audio counts one sample per audio frame (QuickTime File
+/// Format, "Sound Sample Descriptions"; ISO/IEC 23003-5 does the same),
+/// a few bytes each. Frames lasting one media tick are delivered this
+/// many to a packet — fewer at the end of a chunk, where the sample
+/// duration changes and at an edit boundary.
+const PCM_FRAMES_PER_PACKET: u32 = 1024;
+
+/// True when a track's table samples are single frames of uncompressed
+/// (or G.711 companded) audio that can be concatenated into packets.
+fn groups_pcm_frames(t: &Track) -> bool {
+    (t.pcm.is_some() || matches!(&t.codec_id_fourcc, b"ulaw" | b"alaw"))
+        && t.stsz.uniform().is_some()
+        && t.ctts.is_empty()
+        && t.stss.is_empty()
+}
+
+impl SampleWalk {
+    fn new(t: &Track, track_idx: u32) -> Self {
+        let n = t.stsz.len();
+        Self {
+            track_idx,
+            n,
+            n_u32: u32::try_from(n).unwrap_or(u32::MAX),
+            stts: RunCursor::new(),
+            ctts: RunCursor::new(),
+            sync: SyncCursor::new(&t.stss),
+            media_dts: 0,
+            i: 0,
+            entry: 0,
+            entered: false,
+            chunk: 1,
+            chunk_wrapped: false,
+            next_chunk: 1,
+            left: 0,
+            offset: 0,
+            sdi: 1,
+            last_placed: None,
+            leftover_at: None,
+            group: if groups_pcm_frames(t) {
+                PCM_FRAMES_PER_PACKET
+            } else {
+                1
+            },
         }
     }
 
-    // Per-sample keyframe flags. Per ISO/IEC 14496-12, an absent or empty
-    // stss means every sample is a sync frame (this is the norm for audio
-    // and intra-only video). Otherwise only the 1-based indices listed in
-    // stss are sync frames.
-    let stss_all_keyframes = t.stss.is_empty();
-    let stss_set: std::collections::HashSet<u32> = t.stss.iter().copied().collect();
+    /// Upper bound on the packets this walk emits.
+    fn packet_bound(&self, t: &Track) -> usize {
+        if self.group <= 1 {
+            return self.n;
+        }
+        // A packet ends at a chunk end, at an `stts` run end and at an
+        // edit boundary as well as when it is full.
+        let breaks = t.chunk_offsets.len() + t.stts.len() + 2 * t.elst_timeline.segments.len();
+        (self.n / self.group as usize + 1).saturating_add(breaks)
+    }
 
-    // Compute each sample's absolute offset.
-    for i in 0..n_samples {
-        let chunk = chunk_of_sample[i] as usize;
-        if chunk == 0 || chunk > t.chunk_offsets.len() {
-            return Err(Error::invalid(format!(
-                "MP4: chunk index {chunk} out of range (track {track_idx})"
-            )));
+    fn chunk_offset(&self, t: &Track, chunk: usize) -> Result<u64> {
+        t.chunk_offsets
+            .get(chunk.wrapping_sub(1))
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "MP4: chunk index {chunk} out of range (track {})",
+                    self.track_idx
+                ))
+            })
+    }
+
+    /// The file offset of the next sample, `None` when the track is
+    /// exhausted, an error when the sample-to-chunk runs name a chunk
+    /// the offset table does not hold.
+    fn peek_offset(&mut self, t: &Track) -> Result<Option<u64>> {
+        if self.i >= self.n {
+            return Ok(None);
         }
-        let chunk_off = t.chunk_offsets[chunk - 1];
-        // Sum sizes of preceding samples in this chunk.
-        let chunk_start_sample = i - sample_within_chunk[i] as usize;
-        let mut preceding: u64 = 0;
-        for j in chunk_start_sample..i {
-            preceding += t.stsz[j] as u64;
+        if self.left > 0 {
+            return Ok(Some(self.offset));
         }
-        let size = t.stsz[i];
-        let (dts_v, dur) = pts[i];
+        if let Some(at) = self.leftover_at {
+            self.offset = at;
+            self.left = 1;
+            return Ok(Some(at));
+        }
+        // stsc is run-length: each entry says "starting at
+        // first_chunk, every chunk has `samples_per_chunk` samples"
+        // until the next entry's first_chunk.
+        loop {
+            let Some(&(first_chunk, spc, sdi)) = t.stsc.get(self.entry) else {
+                // Samples the stsc runs did not cover (an invalid file
+                // — but don't crash): each is placed at the start of
+                // the last chunk used.
+                let (chunk, sdi) = self.last_placed.unwrap_or((1, 1));
+                let at = self.chunk_offset(t, chunk)?;
+                self.leftover_at = Some(at);
+                self.sdi = sdi;
+                self.offset = at;
+                self.left = 1;
+                return Ok(Some(at));
+            };
+            let end_chunk = t
+                .stsc
+                .get(self.entry + 1)
+                .map_or(t.chunk_offsets.len() as u64 + 1, |e| u64::from(e.0));
+            if !self.entered {
+                self.chunk = self.next_chunk.max(first_chunk);
+                self.chunk_wrapped = false;
+                self.entered = true;
+            }
+            // `samples_per_chunk` is clamped to the sample count so a
+            // forged `u32::MAX` cannot overflow the per-chunk count.
+            let spc = spc.min(self.n_u32);
+            if spc == 0 {
+                // A run of empty chunks places nothing: step over it
+                // whole rather than chunk by chunk (the run length is
+                // a forged-able 32-bit difference).
+                let end = u32::try_from(end_chunk).unwrap_or(u32::MAX);
+                self.next_chunk = self.chunk.max(end);
+                self.entry += 1;
+                self.entered = false;
+                continue;
+            }
+            if !self.chunk_wrapped && u64::from(self.chunk) < end_chunk {
+                // Open the chunk: it places at least one sample, so
+                // the walk is bounded by the sample count.
+                let c = self.chunk as usize;
+                self.offset = self.chunk_offset(t, c)?;
+                self.left = spc;
+                self.sdi = sdi;
+                self.last_placed = Some((c, sdi));
+                match self.chunk.checked_add(1) {
+                    Some(next) => self.chunk = next,
+                    None => self.chunk_wrapped = true,
+                }
+                return Ok(Some(self.offset));
+            }
+            self.next_chunk = self.chunk;
+            self.entry += 1;
+            self.entered = false;
+        }
+    }
+
+    /// Produce the sample [`Self::peek_offset`] just located; `seq` is
+    /// its place in the order of expansion.
+    fn emit(&mut self, t: &Track, seq: u64) -> SampleRef {
+        let mut size = t.stsz.get(self.i);
+        // Past the end of the stts runs the delta is zero.
+        let mut dur = self.stts.next(&t.stts).map_or(0, i64::from);
+        let cts_offset = self.ctts.next(&t.ctts).map_or(0, i64::from);
+        // Uncompressed audio, one frame a media tick: take the frames
+        // that follow in the chunk with this one, up to a full packet
+        // — stopping where the frame duration changes and at the next
+        // edit boundary, so the edit list still cuts between packets.
+        let mut taken = 1u32;
+        if self.group > 1 && dur == 1 {
+            let room = u32::try_from(self.n - self.i).unwrap_or(u32::MAX);
+            let mut want = self.group.min(self.left).min(room);
+            if let Some(boundary) = t.elst_timeline.next_boundary_after(self.media_dts) {
+                let frames = boundary - self.media_dts;
+                want = want.min(u32::try_from(frames).unwrap_or(u32::MAX));
+            }
+            taken += self.stts.take_same(want.saturating_sub(1));
+            size = size.saturating_mul(taken);
+            dur = dur.saturating_mul(i64::from(taken));
+        }
         // CTS = DTS + ctts_offset (§8.6.1.3). Streams without a ctts
-        // box leave `cts_offsets` zero-filled, so audio + intra-only
-        // video continue to take the DTS path unchanged.
+        // box take the DTS path unchanged.
         //
         // The edit list (§8.6.6) maps the media composition time onto
         // the presentation timeline: each edit segment contributes a
@@ -12429,28 +13196,99 @@ fn expand_samples(t: &Track, track_idx: u32, out: &mut Vec<SampleRef>) -> Result
         // out), and media the list never presents is delivered with
         // the discard flag set. Tracks without an elst take the
         // identity mapping.
-        let media_cts = dts_v.saturating_add(cts_offsets[i]);
-        let (elst_delta, presented) = t.elst_timeline.delta_for_cts(media_cts);
-        let cts_v = media_cts.saturating_add(elst_delta);
-        let dts_v_shifted = dts_v.saturating_add(elst_delta);
-        let one_based = (i as u32) + 1;
-        let keyframe = stss_all_keyframes || stss_set.contains(&one_based);
-        out.push(SampleRef {
-            track_idx,
-            offset: chunk_off + preceding,
+        let media_cts = self.media_dts.saturating_add(cts_offset);
+        let (elst_delta, presented) = t.elst_timeline.delta_for_span(media_cts, dur);
+        let sample = SampleRef {
+            track_idx: self.track_idx,
+            offset: self.offset,
             size,
-            pts: cts_v,
-            dts: dts_v_shifted,
-            duration: dur,
-            keyframe,
+            edit_shift: elst_delta,
+            // A 32-bit `stts` delta, or up to 1024 one-tick frames.
+            duration: dur as u32,
+            // Per ISO/IEC 14496-12, an absent or empty stss means
+            // every sample is a sync frame (the norm for audio and
+            // intra-only video).
+            keyframe: self.sync.is_sync(&t.stss, (self.i as u32).wrapping_add(1)),
             discard: !presented,
-            sdi: sdi_of_sample[i],
-            trim_skip: 0,
-            trim_discard: 0,
-            media_dts: dts_v,
-            cts_offset: cts_offsets[i],
-            seq: out.len() as u64,
-        });
+            sdi: self.sdi,
+            media_dts: self.media_dts,
+            // A 32-bit `ctts` offset.
+            cts_offset: cts_offset as i32,
+            seq,
+        };
+        self.media_dts = self.media_dts.saturating_add(dur);
+        self.offset = self.offset.saturating_add(u64::from(size));
+        self.left = self.left.saturating_sub(taken);
+        self.i += taken as usize;
+        sample
+    }
+}
+
+/// Expand one track's sample tables into `out`, in decode order.
+#[cfg(test)]
+fn expand_samples(t: &Track, track_idx: u32, out: &mut Vec<SampleRef>) -> Result<()> {
+    let mut walk = SampleWalk::new(t, track_idx);
+    out.reserve(walk.packet_bound(t));
+    while walk.peek_offset(t)?.is_some() {
+        let s = walk.emit(t, out.len() as u64);
+        out.push(s);
+    }
+    Ok(())
+}
+
+/// Expand every track's sample tables into `out` in file order — by
+/// offset, then track, then decode order — merging the tracks as they
+/// are walked, so interleaved tracks need no sort afterwards. A track
+/// whose own offsets go backwards makes a merge impossible; the result
+/// is then sorted into the same order.
+fn expand_tracks(tracks: &[Track], out: &mut Vec<SampleRef>) -> Result<()> {
+    use std::cmp::Reverse;
+    let start = out.len();
+    let mut walks: Vec<SampleWalk> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| SampleWalk::new(t, i as u32))
+        .collect();
+    out.reserve(
+        walks
+            .iter()
+            .zip(tracks)
+            .map(|(w, t)| w.packet_bound(t))
+            .sum(),
+    );
+    // (offset of the track's next sample, track)
+    let mut heads = std::collections::BinaryHeap::with_capacity(walks.len());
+    for (i, w) in walks.iter_mut().enumerate() {
+        if let Some(offset) = w.peek_offset(&tracks[i])? {
+            heads.push(Reverse((offset, i)));
+        }
+    }
+    let mut ordered = true;
+    while let Some(Reverse((offset, i))) = heads.pop() {
+        let w = &mut walks[i];
+        let t = &tracks[i];
+        // Stay on this track while it remains the lowest: a run of one
+        // track's samples costs no heap traffic.
+        let mut at = offset;
+        loop {
+            let s = w.emit(t, out.len() as u64);
+            out.push(s);
+            match w.peek_offset(t)? {
+                None => break,
+                Some(next) => {
+                    ordered &= next >= at;
+                    let stays = heads.peek().is_none_or(|&Reverse(other)| (next, i) < other);
+                    if !stays || next < at {
+                        heads.push(Reverse((next, i)));
+                        break;
+                    }
+                    at = next;
+                }
+            }
+        }
+    }
+    if !ordered {
+        out[start..].sort_by_key(|s| (s.offset, s.track_idx, s.seq));
     }
     Ok(())
 }
@@ -12462,7 +13300,7 @@ fn sample_dts_us(s: &SampleRef, timescale: u32) -> Option<i128> {
     if timescale == 0 {
         None
     } else {
-        Some((s.dts as i128) * INTERLEAVE_WINDOW_US / (timescale as i128))
+        Some((s.dts() as i128) * INTERLEAVE_WINDOW_US / (timescale as i128))
     }
 }
 
@@ -12604,52 +13442,26 @@ fn build_ctx<'a>(tag: &'a CodecTag, t: &'a Track) -> ProbeContext<'a> {
 fn fill_params_from_samples(
     streams: &mut [StreamInfo],
     tracks: &[Track],
-    samples: &[SampleRef],
     input: &mut dyn ReadSeek,
+    timing_of: &dyn Fn(usize, bool) -> Option<VideoTiming>,
 ) -> Result<()> {
     for (i, (stream, t)) in streams.iter_mut().zip(tracks).enumerate() {
         if stream.params.media_type != MediaType::Video {
             continue;
         }
-        let mut first: Option<&SampleRef> = None;
-        let mut last: Option<&SampleRef> = None;
-        for s in samples.iter().filter(|s| s.track_idx as usize == i) {
-            if first.is_none_or(|f| s.dts < f.dts) {
-                first = Some(s);
-            }
-            if last.is_none_or(|l| s.dts >= l.dts) {
-                last = Some(s);
-            }
-        }
-        let (Some(first), Some(last)) = (first, last) else {
+        let Some(VideoTiming { first, frame }) = timing_of(i, stream.params.frame_rate.is_none())
+        else {
             continue;
         };
-        if stream.params.frame_rate.is_none() {
-            let mut delta: Option<i64> = None;
-            let mut constant = true;
-            for s in samples.iter().filter(|s| s.track_idx as usize == i) {
-                if std::ptr::eq(s, last) && !std::ptr::eq(s, first) {
-                    continue;
-                }
-                match delta {
-                    None => delta = Some(s.duration),
-                    Some(d) if d == s.duration => {}
-                    Some(_) => {
-                        constant = false;
-                        break;
-                    }
-                }
-            }
-            let tb = stream.time_base.0;
-            if constant
-                && let Some(d) = delta
-                && d > 0
-                && tb.num > 0
-                && tb.den > 0
-                && let Some(n) = tb.num.checked_mul(d)
-            {
-                stream.params.frame_rate = Some(Rational::new(tb.den, n).reduced());
-            }
+        let tb = stream.time_base.0;
+        if stream.params.frame_rate.is_none()
+            && let Some(d) = frame
+            && d > 0
+            && tb.num > 0
+            && tb.den > 0
+            && let Some(n) = tb.num.checked_mul(d)
+        {
+            stream.params.frame_rate = Some(Rational::new(tb.den, n).reduced());
         }
         if stream.params.codec_id.as_str() == "vp9"
             && stream.params.pixel_format.is_none()
@@ -12664,6 +13476,53 @@ fn fill_params_from_samples(
         }
     }
     Ok(())
+}
+
+/// What [`fill_params_from_samples`] needs of a video track's samples.
+struct VideoTiming {
+    /// The sample decoded first.
+    first: SampleRef,
+    /// The one duration every sample but the last has (a lone sample:
+    /// its own), when there is one and it was asked for.
+    frame: Option<i64>,
+}
+
+impl VideoTiming {
+    /// From a track's samples, which `samples` hands out from the
+    /// start each time it is called.
+    fn of<I: Iterator<Item = SampleRef>>(samples: impl Fn() -> I, frame: bool) -> Option<Self> {
+        let mut first: Option<SampleRef> = None;
+        let mut last: Option<SampleRef> = None;
+        for s in samples() {
+            if first.is_none_or(|f| s.dts() < f.dts()) {
+                first = Some(s);
+            }
+            if last.is_none_or(|l| s.dts() >= l.dts()) {
+                last = Some(s);
+            }
+        }
+        let (first, last) = (first?, last?);
+        let mut delta: Option<i64> = None;
+        if frame {
+            for s in samples() {
+                if s.seq == last.seq && s.seq != first.seq {
+                    continue;
+                }
+                match delta {
+                    None => delta = Some(s.duration()),
+                    Some(d) if d == s.duration() => {}
+                    Some(_) => {
+                        delta = None;
+                        break;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            first,
+            frame: delta,
+        })
+    }
 }
 
 fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> StreamInfo {
@@ -12739,13 +13598,44 @@ fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> Strea
     {
         params.channels = Some(n);
     }
+    // The entry's 16.16 `samplerate` cannot hold 64 kHz and above
+    // (§12.2.3) and writers leave something else there (half the rate,
+    // or zero), so the AudioSpecificConfig decides. An entry at twice
+    // the core rate of a config without explicit SBR signalling is
+    // left alone: that is a writer stating the output rate of
+    // implicitly signalled SBR.
     if params.codec_id.as_str() == "aac"
         && let Some(r) = crate::aac::asc_rates(&params.extradata)
-        && let (Some(out), Some(entry)) = (r.sbr_rate, params.sample_rate)
-        && entry == r.core_rate
-        && out != entry
     {
-        params.sample_rate = Some(out);
+        let declared = r.sbr_rate.unwrap_or(r.core_rate);
+        let implicit_sbr = r.sbr_rate.is_none() && params.sample_rate == r.core_rate.checked_mul(2);
+        if declared != 0 && !implicit_sbr {
+            params.sample_rate = Some(declared);
+        }
+    }
+    // FLAC: the STREAMINFO block (RFC 9639 §8.2) behind its 4-byte
+    // metadata block header declares the stream's rate (20 bits),
+    // channel count and sample depth; the entry's 16.16 `samplerate`
+    // cannot hold the rates above 65535 Hz.
+    if params.codec_id.as_str() == "flac"
+        && params.extradata.len() >= 4 + 18
+        && params.extradata[0] & 0x7F == 0
+    {
+        let si = &params.extradata[4..];
+        let rate = u32::from(si[10]) << 12 | u32::from(si[11]) << 4 | u32::from(si[12]) >> 4;
+        let channels = u16::from((si[12] >> 1) & 0x7) + 1;
+        let bits = (u16::from(si[12] & 1) << 4 | u16::from(si[13] >> 4)) + 1;
+        if rate != 0 {
+            params.sample_rate = Some(rate);
+        }
+        params.channels = Some(channels);
+        params.sample_format = match bits {
+            8 => Some(SampleFormat::U8),
+            16 => Some(SampleFormat::S16),
+            24 => Some(SampleFormat::S24),
+            32 => Some(SampleFormat::S32),
+            _ => params.sample_format,
+        };
     }
     // ALAC: the `alac` sample entry's channelcount, samplesize and
     // samplerate are legacy fields (macOS's ALAC writer leaves them at
@@ -14113,6 +15003,9 @@ fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> Strea
     }
 }
 
+#[path = "demux_lazy.rs"]
+mod lazy;
+
 // --- Demuxer state --------------------------------------------------------
 
 /// The concrete MP4 / ISOBMFF demuxer behind [`open`].
@@ -14134,9 +15027,25 @@ pub struct Mp4Demuxer {
     /// `in24` …) reaches the little-endian PCM codecs; 0 = as stored.
     pcm_swap: Vec<usize>,
     streams: Vec<StreamInfo>,
+    /// Every sample, in file order — of a movie whose tables were
+    /// expanded at open. Empty when `on_demand` holds the tables.
     samples: Vec<SampleRef>,
     cursor: usize,
+    /// The sample tables, read as packets are asked for.
+    on_demand: Option<Box<lazy::LazyTables>>,
+    /// Per-stream sync-sample index, built on the stream's first seek.
+    sync_indexes: Vec<Option<SyncIndex>>,
+    /// Read-ahead block: `read_block` holds the input bytes starting at
+    /// `read_block_start`; refilled `read_block_size` bytes at a time.
+    read_block: Vec<u8>,
+    read_block_start: u64,
+    read_block_size: usize,
     metadata: Vec<(String, String)>,
+    /// Images of the movie's metadata item list (cover art).
+    pictures: Vec<AttachedPicture>,
+    /// The chapter list: the samples of the text track a `chap` track
+    /// reference names.
+    chapters: Vec<Chapter>,
     duration_micros: i64,
     /// Parsed `sidx` SegmentIndexBoxes; one per top-level sidx encountered.
     /// Consulted by `seek_to` as a secondary fast-path when no `tfra`
@@ -14305,15 +15214,9 @@ pub struct Mp4Demuxer {
     /// channel as `meco_*` keys.
     #[allow(dead_code)]
     meco: MecoBox,
-    /// Per-track media timescale (1-based parallel to `track_ids`),
-    /// needed to translate `tfra.time` (track timescale) to the seek-to
-    /// caller's pts (also track timescale, but this lets us add unit
-    /// asserts later if they diverge).
     #[allow(dead_code)]
     movie_timescale: u32,
     movie_header: MovieHeader,
-    track_timescales: Vec<u32>,
-    track_ids: Vec<u32>,
     /// Per-stream §8.6.6 edit lists in typed form (empty Vec = no
     /// `edts`/`elst` on that track). The demuxer has already applied
     /// the timeline mapping to packet timestamps; this surface is for
@@ -14329,6 +15232,8 @@ pub struct Mp4Demuxer {
     mdhd_timestamps: Vec<HeaderTimestamps>,
     /// Per-stream gapless audio timing ([`Self::gapless_timing`]).
     gapless: Vec<Option<GaplessTiming>>,
+    /// Per-stream audio roll distance ([`Self::audio_roll_distance`]).
+    roll_distances: Vec<Option<i16>>,
     /// The moov carries an `mvex` ([`Self::is_fragmented`]).
     fragmented: bool,
     /// The first `ftyp`'s major brand ([`Self::major_brand`]).
@@ -14341,9 +15246,9 @@ pub struct Mp4Demuxer {
     /// by `next_packet` (`None` before the first packet). See
     /// [`Self::sample_description_index_of_last_packet`].
     last_sdi: Option<u32>,
-    /// Per track: what a seek's landing packet skips (audio tracks with
-    /// encoder delay, see `audio_trim`).
-    seek_trims: Vec<Option<audio_trim::SeekTrim>>,
+    /// Per track: audio encoder delay, tail discard, and seek priming
+    /// (see `audio_trim`).
+    track_trims: Vec<Option<audio_trim::TrackTrim>>,
     /// Per track: a seek happened and the track's next packet has not
     /// been read yet.
     seek_pending: Vec<bool>,
@@ -14452,6 +15357,21 @@ impl Mp4Demuxer {
     #[allow(dead_code)]
     pub fn treps(&self) -> &[TrepRecord] {
         &self.treps
+    }
+
+    /// ISO/IEC 14496-12 §8.16.3 — every top-level `sidx`
+    /// SegmentIndexBox, in file order. `seek_to` does not consult them
+    /// (it has every fragment's samples in hand); they are surfaced for
+    /// tooling that plans byte-range fetches.
+    pub fn sidxes(&self) -> &[SidxRecord] {
+        &self.sidxes
+    }
+
+    /// ISO/IEC 14496-12 §8.8.11 — the `tfra` random-access tables of a
+    /// trailing `mfra`, one per indexed track. Like [`Self::sidxes`],
+    /// informational: `seek_to` works from the samples themselves.
+    pub fn tfras(&self) -> &[TfraRecord] {
+        &self.tfras
     }
 
     /// ISO/IEC 14496-12 §8.16.4 — all `ssix` SubsegmentIndexBoxes
@@ -14831,13 +15751,28 @@ impl Mp4Demuxer {
         self.mdhd_timestamps.get(stream_index as usize).copied()
     }
 
-    /// The gapless timing of `stream_index`'s audio track: from the
-    /// M4A `iTunSMPB` item, else from a single-entry edit list on a
-    /// track with an AAC `roll` sample group; `None` otherwise (or for
-    /// a non-audio stream). Counts are in samples at the stream's
-    /// reported `sample_rate`; see [`GaplessTiming`].
+    /// The gapless timing of `stream_index`'s audio track, reconciled
+    /// from every carriage the file holds — the `iTunSMPB` freeform
+    /// item, an edit list on a track with a `roll` / `prol` sample
+    /// group, a plain trimming edit list — under the precedence
+    /// documented on [`GaplessTiming`]; `None` when the track carries
+    /// none of them. Counts are in samples at the stream's reported
+    /// `sample_rate`.
     pub fn gapless_timing(&self, stream_index: u32) -> Option<GaplessTiming> {
         self.gapless.get(stream_index as usize).copied().flatten()
+    }
+
+    /// The `roll_distance` of `stream_index`'s audio `roll` (§10.1
+    /// AudioRollRecoveryEntry) or `prol` (AudioPreRollEntry) sample
+    /// group description: how many packets before a seek target must
+    /// be decoded for its output to be correct (negative: `-1` is one
+    /// packet of pre-roll). `None` for a track without such a group.
+    /// Mirrored on the stream's options as `audio_roll_distance`.
+    pub fn audio_roll_distance(&self, stream_index: u32) -> Option<i16> {
+        self.roll_distances
+            .get(stream_index as usize)
+            .copied()
+            .flatten()
     }
 
     /// `mvhd`'s timescale: the unit of the edit lists' segment durations.
@@ -14890,12 +15825,22 @@ impl Mp4Demuxer {
     /// The stream's samples in decode order: its sample table, then its
     /// movie fragments in file order. Times are on the media timeline;
     /// [`Self::edit_list`] maps them onto the presentation.
+    ///
+    /// Uncompressed audio is listed as the packets it is delivered in
+    /// (up to 1024 one-tick audio frames each), not frame by frame.
     pub fn samples(&self, stream_index: u32) -> Vec<SampleInfo> {
-        let mut track: Vec<&SampleRef> = self
-            .samples
-            .iter()
-            .filter(|s| s.track_idx == stream_index)
-            .collect();
+        let mut track: Vec<SampleRef> = match &self.on_demand {
+            Some(tables) => tables
+                .track(stream_index as usize)
+                .map(|walk| walk.collect())
+                .unwrap_or_default(),
+            None => self
+                .samples
+                .iter()
+                .filter(|s| s.track_idx == stream_index)
+                .copied()
+                .collect(),
+        };
         track.sort_by_key(|s| s.seq);
         track
             .into_iter()
@@ -14903,8 +15848,8 @@ impl Mp4Demuxer {
                 offset: s.offset,
                 size: s.size,
                 decode_time: s.media_dts,
-                composition_time: s.media_dts.saturating_add(s.cts_offset),
-                duration: s.duration,
+                composition_time: s.media_dts.saturating_add(i64::from(s.cts_offset)),
+                duration: s.duration(),
                 sync: s.keyframe,
                 sample_description_index: s.sdi,
             })
@@ -14942,11 +15887,14 @@ impl Demuxer for Mp4Demuxer {
 
     fn next_packet(&mut self) -> Result<Packet> {
         self.packet_metadata = PacketMetadata::default();
-        if self.cursor >= self.samples.len() {
-            return Err(Error::Eof);
-        }
-        let s = self.samples[self.cursor];
-        self.cursor += 1;
+        let s = match self.on_demand.as_mut() {
+            Some(tables) => tables.next()?.ok_or(Error::Eof)?,
+            None => {
+                let s = *self.samples.get(self.cursor).ok_or(Error::Eof)?;
+                self.cursor += 1;
+                s
+            }
+        };
         self.last_sdi = Some(s.sdi);
         // A forged sample size (stsz / trun) cannot exceed what the
         // input actually holds past the sample's offset — reject
@@ -14964,9 +15912,7 @@ impl Demuxer for Mp4Demuxer {
                 )));
             }
         }
-        self.input.seek(SeekFrom::Start(s.offset))?;
-        let mut data = vec![0u8; s.size as usize];
-        self.input.read_exact(&mut data)?;
+        let mut data = self.read_sample(s.offset, s.size as usize)?;
         if let Some(&width) = self.pcm_swap.get(s.track_idx as usize) {
             swap_sample_bytes(&mut data, width);
         }
@@ -14975,9 +15921,9 @@ impl Demuxer for Mp4Demuxer {
         // CTS for `pts` (display order), DTS for `dts` (decode order).
         // For tracks without a ctts box `pts == dts` because the
         // demuxer fills `cts_offsets[i]` with zero (§8.6.1.3).
-        pkt.pts = Some(s.pts);
-        pkt.dts = Some(s.dts);
-        pkt.duration = Some(s.duration);
+        pkt.pts = Some(s.pts());
+        pkt.dts = Some(s.dts());
+        pkt.duration = Some(s.duration());
         pkt.flags.keyframe = s.keyframe;
         // §8.6.6: media the edit list never presents (decode pre-roll
         // / excised ranges) is delivered for decoding but flagged so a
@@ -14986,30 +15932,51 @@ impl Demuxer for Mp4Demuxer {
         // Encoder delay and end padding (see `audio_trim`); after a seek a
         // track's first packet skips what priming lies ahead of it.
         let track = s.track_idx as usize;
-        let mut skip = s.trim_skip;
-        if self.seek_pending.get(track).copied().unwrap_or(false) {
+        let after_seek = if self.seek_pending.get(track).copied().unwrap_or(false) {
             self.seek_pending[track] = false;
-            if let Some(trim) = self.seek_trims[track] {
-                skip = trim.skip_at(s.dts);
+            true
+        } else {
+            false
+        };
+        if let Some(trim) = self.track_trims.get(track).copied().flatten() {
+            let (skip, discard_padding) = trim.trim_for(&s, after_seek);
+            if (skip > 0 || discard_padding > 0) && trim.sample_rate > 0 {
+                self.packet_metadata.audio_trim = Some(AudioTrim {
+                    skip_samples: skip,
+                    discard_padding,
+                    sample_rate: trim.sample_rate,
+                });
             }
-        }
-        let rate = self.track_timescales.get(track).copied().unwrap_or(0);
-        if (skip > 0 || s.trim_discard > 0) && rate > 0 {
-            self.packet_metadata.audio_trim = Some(AudioTrim {
-                skip_samples: skip,
-                discard_padding: s.trim_discard,
-                sample_rate: rate,
-            });
         }
         Ok(pkt)
     }
 
+    /// Position the demuxer so that decoding from the next packet
+    /// yields correct output at `pts` (the stream's time base, on the
+    /// presentation timeline — after the edit list, in composition
+    /// time), and return the presentation time of the packet landed
+    /// on.
+    ///
+    /// The landing packet is the stream's last sync sample whose
+    /// presentation time is at or before `pts` (the first sync sample
+    /// when `pts` precedes them all). Its timestamp already carries
+    /// the composition offset (§8.6.1.3) and the edit-list mapping
+    /// (§8.6.6), so the lookup is the same for a sample-table file and
+    /// for a fragmented one, with or without `sidx` / `mfra` — those
+    /// indexes exist so a reader can find a fragment without having
+    /// read it, and this demuxer has every fragment's samples in hand.
+    /// For an audio stream with a `roll` / `prol` group (§10.1) the
+    /// landing packet is moved back by the roll distance, so the
+    /// decoder has its pre-roll before the target.
+    ///
+    /// The lookup is a binary search over a per-stream index of sync
+    /// samples, built on the stream's first seek.
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         self.packet_metadata = PacketMetadata::default();
         let landed = self.seek_cursor(stream_index, pts)?;
         // Each audio track's next packet skips the priming still ahead of
         // it (mov.c `mov_get_skip_samples`).
-        for (pending, trim) in self.seek_pending.iter_mut().zip(&self.seek_trims) {
+        for (pending, trim) in self.seek_pending.iter_mut().zip(&self.track_trims) {
             *pending = trim.is_some();
         }
         Ok(landed)
@@ -15021,6 +15988,14 @@ impl Demuxer for Mp4Demuxer {
 
     fn metadata(&self) -> &[(String, String)] {
         &self.metadata
+    }
+
+    fn attached_pictures(&self) -> &[AttachedPicture] {
+        &self.pictures
+    }
+
+    fn chapters(&self) -> &[Chapter] {
+        &self.chapters
     }
 
     fn duration_micros(&self) -> Option<i64> {
@@ -15040,205 +16015,229 @@ impl Mp4Demuxer {
                 "MP4: stream index {stream_index} out of range"
             )));
         }
-
-        // Optional fast-path: if we have a `tfra` random-access index
-        // for this track, use it to locate the moof byte offset of the
-        // last keyframe at-or-before `pts`. We then convert the
-        // `moof_offset` back to a sample index by looking up the first
-        // sample of this track whose `offset >= moof_offset`. This is
-        // O(log N) on the tfra (binary search by time) + O(N) on the
-        // sample list (linear scan from the moof boundary), where the
-        // sample list scan is bounded by one fragment's worth of
-        // samples — far better than the full O(N) walk below.
-        //
-        // The tfra entries' `time` field is in this track's media
-        // timescale, same as the caller's `pts`.
-        if let Some(target) = self.tfra_seek_target(stream_index, pts) {
-            // Find the cursor: first sample of this track whose offset
-            // matches the moof's first sample. The moof's samples land
-            // in mdat, which starts after the moof box; the first one
-            // belongs to this track (single-track sidx) or the first
-            // traf for this track.
-            for (i, s) in self.samples.iter().enumerate() {
-                if s.track_idx != stream_index {
-                    continue;
-                }
-                if s.offset >= target.moof_offset && s.keyframe {
-                    self.cursor = i;
-                    return Ok(s.pts);
-                }
-            }
-            // Fall through to the linear scan if the tfra entry didn't
-            // resolve cleanly (e.g. mdat layout the file lied about).
+        let roll = self
+            .roll_distances
+            .get(stream_index as usize)
+            .copied()
+            .flatten()
+            .filter(|&d| d < 0);
+        if let Some(tables) = self.on_demand.as_mut() {
+            return tables
+                .seek(stream_index as usize, pts, roll)?
+                .ok_or_else(|| {
+                    Error::unsupported(format!(
+                        "MP4: no keyframes in stream {stream_index} to seek to"
+                    ))
+                });
         }
-
-        // Secondary fast-path: if `tfra` didn't apply (no mfra in the
-        // file, or none of the file's tfras index this track), but the
-        // file carries a `sidx` (typical for DASH on-demand profile,
-        // §8.16.3), use it to find the subsegment whose decode-time
-        // range contains `pts` and snap to the first keyframe at or
-        // after that subsegment's byte offset. The sample-list scan is
-        // bounded by one subsegment's samples.
-        if let Some(target_offset) = self.sidx_seek_target(stream_index, pts) {
-            for (i, s) in self.samples.iter().enumerate() {
-                if s.track_idx != stream_index {
-                    continue;
-                }
-                if s.offset >= target_offset && s.keyframe {
-                    self.cursor = i;
-                    return Ok(s.pts);
-                }
-            }
-            // Fall through to the linear scan if no keyframe lands at
-            // or after the sidx-pointed offset (corrupt sidx, etc.).
-        }
-
-        // Default linear scan: find the last keyframe of this stream
-        // with pts <= target.
-        let mut best_cursor: Option<usize> = None;
-        let mut best_pts: i64 = 0;
-        for (i, s) in self.samples.iter().enumerate() {
-            if s.track_idx != stream_index || !s.keyframe {
-                continue;
-            }
-            if s.pts <= pts {
-                if best_cursor.is_none() || s.pts >= best_pts {
-                    best_cursor = Some(i);
-                    best_pts = s.pts;
-                }
-            } else {
-                break;
-            }
-        }
-        // If no keyframe at-or-before target but there is any keyframe,
-        // fall back to the first keyframe of this stream (pts 0).
-        if best_cursor.is_none() {
-            for (i, s) in self.samples.iter().enumerate() {
-                if s.track_idx == stream_index && s.keyframe {
-                    best_cursor = Some(i);
-                    best_pts = s.pts;
-                    break;
-                }
-            }
-        }
-        let cursor = best_cursor.ok_or_else(|| {
-            Error::unsupported(format!(
+        let index = self.sync_index(stream_index);
+        let Some(&first) = index.by_position.first() else {
+            return Err(Error::unsupported(format!(
                 "MP4: no keyframes in stream {stream_index} to seek to"
-            ))
-        })?;
+            )));
+        };
+        // Last sync sample at or before the target; equal presentation
+        // times resolve to the later sample.
+        let k = index.by_pts.partition_point(|&(p, _)| p <= pts);
+        let mut cursor = match k.checked_sub(1) {
+            Some(k) => index.by_pts[k].1,
+            None => first,
+        };
+        // §10.1: back up by the audio roll distance (a negative count
+        // of samples), then — when not every sample is a sync sample
+        // (`prol`) — to the sync sample at or before that position.
+        if let Some(distance) = roll {
+            let mut steps = distance.unsigned_abs();
+            let mut at = cursor;
+            let mut i = cursor;
+            while steps > 0 && i > 0 {
+                i -= 1;
+                if self.samples[i].track_idx == stream_index {
+                    at = i;
+                    steps -= 1;
+                }
+            }
+            if !self.samples[at].keyframe {
+                let index = self.sync_index(stream_index);
+                let k = index.by_position.partition_point(|&p| p <= at);
+                at = k.checked_sub(1).map_or(cursor, |k| index.by_position[k]);
+            }
+            cursor = at;
+        }
         self.cursor = cursor;
-        Ok(best_pts)
+        Ok(self.samples[cursor].pts())
+    }
+}
+
+/// The text track that holds the chapter list: the first track a
+/// `chap` track reference names, when it is a text track.
+fn chapter_track(tracks: &[Track]) -> Option<usize> {
+    let list = tracks
+        .iter()
+        .flat_map(|t| t.tref.iter())
+        .filter(|(kind, _)| kind == b"chap")
+        .flat_map(|(_, ids)| ids.iter())
+        .find_map(|&id| tracks.iter().position(|t| t.track_id == id))?;
+    matches!(&tracks[list].codec_id_fourcc, b"text" | b"tx3g").then_some(list)
+}
+
+/// Most chapters read from a chapter track, and the longest title.
+const MAX_CHAPTERS: usize = 4096;
+const MAX_CHAPTER_TITLE: u32 = 4096;
+
+/// The movie's chapter list (QuickTime File Format, "Chapter Lists"):
+/// a text track that some track names with a `chap` track reference —
+/// the first such reference found — holds one sample a chapter, shown
+/// from the chapter's start. A text sample is a 16-bit length and that
+/// many bytes of text ("Text Sample Data"); 3GPP timed text samples
+/// begin the same way.
+fn read_chapter_list(
+    tracks: &[Track],
+    samples: &[SampleRef],
+    input: &mut dyn ReadSeek,
+    file_size: u64,
+) -> Vec<Chapter> {
+    let Some(list) = chapter_track(tracks) else {
+        return Vec::new();
+    };
+    let t = &tracks[list];
+    let base = TimeBase::new(1, i64::from(t.timescale.max(1)));
+    let mut own: Vec<&SampleRef> = samples
+        .iter()
+        .filter(|s| s.track_idx as usize == list && !s.discard)
+        .take(MAX_CHAPTERS)
+        .collect();
+    own.sort_by_key(|s| s.pts());
+    let mut out = Vec::with_capacity(own.len());
+    for s in own {
+        let size = s.size.min(MAX_CHAPTER_TITLE);
+        if size < 2 || s.offset.saturating_add(u64::from(size)) > file_size {
+            continue;
+        }
+        let mut data = vec![0u8; size as usize];
+        if input.seek(SeekFrom::Start(s.offset)).is_err() || input.read_exact(&mut data).is_err() {
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([data[0], data[1]])).min(data.len() - 2);
+        let title = decode_utf8_or_utf16(&data[2..2 + len]);
+        out.push(Chapter {
+            id: out.len() as u64,
+            start: Timestamp::new(s.pts(), base),
+            end: Timestamp::new(s.pts().saturating_add(s.duration()), base),
+            title: (!title.is_empty()).then_some(title),
+            language: None,
+        });
+    }
+    out
+}
+
+/// Default size of the demuxer's read-ahead block
+/// ([`Mp4Demuxer::set_read_block_size`]).
+pub const DEFAULT_READ_BLOCK_SIZE: usize = 64 * 1024;
+
+impl Mp4Demuxer {
+    /// Set the size of the read-ahead block `next_packet` fills from
+    /// the input: one seek and one read bring in `bytes` of the file,
+    /// and the samples inside are handed out from memory, so a file of
+    /// small interleaved samples costs a system call per block rather
+    /// than two per packet. Samples at least as large as the block are
+    /// read directly. The default is [`DEFAULT_READ_BLOCK_SIZE`]; `0`
+    /// turns read-ahead off (every packet is one seek and one exact
+    /// read, and the demuxer holds no buffer).
+    pub fn set_read_block_size(&mut self, bytes: usize) {
+        self.read_block_size = bytes;
+        self.read_block = Vec::new();
+        self.read_block_start = 0;
     }
 
-    /// Look up the latest tfra entry for `stream_index` whose `time`
-    /// is `<= pts`. Returns the `TfraEntry` or `None` when no tfra
-    /// covers this track or no entry is at-or-before `pts`.
-    fn tfra_seek_target(&self, stream_index: u32, pts: i64) -> Option<TfraEntry> {
-        if self.tfras.is_empty() {
-            return None;
+    /// The payload of the sample at `offset`. The caller has checked
+    /// that `offset + size` lies within the input.
+    fn read_sample(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
+        let block_size = self.read_block_size;
+        if size >= block_size {
+            self.input.seek(SeekFrom::Start(offset))?;
+            let mut data = vec![0u8; size];
+            self.input.read_exact(&mut data)?;
+            return Ok(data);
         }
-        let track_id = self.track_ids.get(stream_index as usize)?;
-        let tfra = self.tfras.iter().find(|t| t.track_id == *track_id)?;
-        if tfra.entries.is_empty() {
-            return None;
-        }
-        let _ts = self.track_timescales.get(stream_index as usize)?;
-        // tfra entries are sorted by `time` per spec. Binary search for
-        // the largest `time <= pts`. We treat negative pts as "before
-        // any keyframe" → return the first entry.
-        if pts < 0 {
-            return Some(tfra.entries[0]);
-        }
-        let target = pts as u64;
-        match tfra.entries.binary_search_by_key(&target, |e| e.time) {
-            Ok(i) => Some(tfra.entries[i]),
-            Err(i) => {
-                if i == 0 {
-                    Some(tfra.entries[0])
-                } else {
-                    Some(tfra.entries[i - 1])
+        let held = offset
+            .checked_sub(self.read_block_start)
+            .and_then(|rel| usize::try_from(rel).ok())
+            .filter(|&rel| {
+                rel.checked_add(size)
+                    .is_some_and(|end| end <= self.read_block.len())
+            });
+        let rel = match held {
+            Some(rel) => rel,
+            None => {
+                // Refill from this sample onwards, no further than the
+                // input goes.
+                let want = usize::try_from(self.input_len.saturating_sub(offset))
+                    .unwrap_or(usize::MAX)
+                    .min(block_size);
+                self.read_block.clear();
+                self.read_block.resize(want, 0);
+                self.input.seek(SeekFrom::Start(offset))?;
+                let mut got = 0usize;
+                while got < want {
+                    match self.input.read(&mut self.read_block[got..]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            self.read_block.clear();
+                            return Err(e.into());
+                        }
+                    }
                 }
+                self.read_block.truncate(got);
+                self.read_block_start = offset;
+                if got < size {
+                    self.read_block.clear();
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                0
             }
-        }
+        };
+        Ok(self.read_block[rel..rel + size].to_vec())
     }
+}
 
-    /// Look up the byte offset of the subsegment that covers `pts` for
-    /// this track, using parsed `sidx` (ISO/IEC 14496-12 §8.16.3) records.
-    ///
-    /// Two on-the-wire shapes are handled, both spec-conformant:
-    ///
-    /// 1. **Single `sidx` indexing N subsegments** (DASH on-demand
-    ///    profile). One sidx record at the start of the file lists
-    ///    every fragment's `(EPT, duration, size)`. We binary-search
-    ///    that table by decode time.
-    ///
-    /// 2. **One `sidx` per fragment, each indexing one subsegment**
-    ///    (DASH live profile / our own muxer's output). Each sidx
-    ///    immediately precedes a `(styp? + moof + mdat)` and reports
-    ///    `EPT` = that fragment's `tfdt`. We pick the latest sidx
-    ///    whose EPT ≤ `pts`.
-    ///
-    /// Both shapes converge on the same return: a byte offset the
-    /// `seek_to` caller can match against `SampleRef::offset` to find
-    /// the first keyframe at-or-after that fragment's first byte. The
-    /// sample-list scan that follows is bounded by one subsegment.
-    ///
-    /// Hierarchical (nested) sidx references are skipped — we keep
-    /// walking media references only. Returns `None` when no sidx
-    /// covers this track, or no reference is at or before `pts`.
-    fn sidx_seek_target(&self, stream_index: u32, pts: i64) -> Option<u64> {
-        if self.sidxes.is_empty() {
-            return None;
-        }
-        let track_id = *self.track_ids.get(stream_index as usize)?;
-        let track_ts = *self.track_timescales.get(stream_index as usize)? as u64;
-        if track_ts == 0 {
-            return None;
-        }
-        let pts_u = if pts < 0 { 0u64 } else { pts as u64 };
+/// A stream's sync samples, for [`Mp4Demuxer::seek_to`]: positions
+/// into the demuxer's file-ordered sample list.
+#[derive(Default)]
+struct SyncIndex {
+    /// `(presentation time, position)`, ascending.
+    by_pts: Vec<(i64, usize)>,
+    /// Positions, ascending (decode order).
+    by_position: Vec<usize>,
+}
 
-        // Walk every sidx whose reference_id matches the track. For
-        // each one, expand its reference list into virtual
-        // `(time_in_sidx_scale, byte_offset)` anchors and remember the
-        // latest anchor whose time ≤ pts (translated into sidx scale).
-        let mut best: Option<u64> = None;
-        let mut first_media_offset: Option<u64> = None;
-        for sidx in self.sidxes.iter().filter(|s| s.reference_id == track_id) {
-            if sidx.references.is_empty() || sidx.timescale == 0 {
-                continue;
-            }
-            let target_sidx_time = if track_ts == sidx.timescale as u64 {
-                pts_u
-            } else {
-                // Multiply with u128 to avoid overflow on long durations.
-                ((pts_u as u128) * (sidx.timescale as u128) / (track_ts as u128)) as u64
-            };
-            let mut cur_time = sidx.earliest_presentation_time;
-            let mut cur_offset = sidx.first_byte_offset;
-            for r in &sidx.references {
-                if r.is_sidx {
-                    // Hierarchical sidx: consumes byte range, no
-                    // media-time anchor to land on.
-                    cur_offset = cur_offset.saturating_add(r.referenced_size as u64);
-                    continue;
-                }
-                if first_media_offset.is_none() {
-                    first_media_offset = Some(cur_offset);
-                }
-                if cur_time <= target_sidx_time {
-                    // Later anchors override earlier ones (we're picking
-                    // the LAST subsegment whose start ≤ pts).
-                    best = Some(cur_offset);
-                }
-                cur_time = cur_time.saturating_add(r.subsegment_duration as u64);
-                cur_offset = cur_offset.saturating_add(r.referenced_size as u64);
-            }
+impl Mp4Demuxer {
+    /// The sync-sample index of `stream_index`, built on first use.
+    fn sync_index(&mut self, stream_index: u32) -> &SyncIndex {
+        let slot = stream_index as usize;
+        if self.sync_indexes.len() <= slot {
+            self.sync_indexes.resize_with(slot + 1, || None);
         }
-        // If pts predates every sidx-indexed subsegment, snap to the
-        // first media reference's offset so the caller still lands on
-        // a keyframe boundary rather than falling through to the slow
-        // path.
-        best.or(first_media_offset)
+        let samples = &self.samples;
+        self.sync_indexes[slot].get_or_insert_with(|| {
+            let by_position: Vec<usize> = samples
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.track_idx == stream_index && s.keyframe)
+                .map(|(i, _)| i)
+                .collect();
+            let mut by_pts: Vec<(i64, usize)> =
+                by_position.iter().map(|&i| (samples[i].pts(), i)).collect();
+            if !by_pts.is_sorted() {
+                by_pts.sort_unstable();
+            }
+            SyncIndex {
+                by_pts,
+                by_position,
+            }
+        })
     }
 }
 
@@ -15850,6 +16849,138 @@ pub fn build_stvi_box(record: &StviRecord) -> Result<Vec<u8>> {
 
 use std::io::Read;
 
+/// Borrow the next `n` bytes of an in-memory box body and advance past
+/// them — the copy-free form of [`read_bytes_vec`] for the nested box
+/// walkers, which would otherwise duplicate a sample table once per
+/// nesting level. `n` derives from an attacker-controlled size field:
+/// anything the buffer cannot back is a truncation error.
+fn take_slice<'a>(cur: &mut std::io::Cursor<&'a [u8]>, n: usize) -> Result<&'a [u8]> {
+    let buf: &'a [u8] = cur.get_ref();
+    let start = usize::try_from(cur.position())
+        .unwrap_or(usize::MAX)
+        .min(buf.len());
+    let end = start
+        .checked_add(n)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| Error::invalid("MP4: truncated box payload"))?;
+    cur.set_position(end as u64);
+    Ok(&buf[start..end])
+}
+
+/// The reader the top-level box walk goes through. A walk over a
+/// fragmented file alternates small reads (a box header, a `moof`)
+/// with skips (`mdat`); done on the input directly that is several
+/// system calls a fragment. Here a seek only moves a position, and a
+/// read that misses the window fetches a block sized for what the walk
+/// expects next — a whole `moof` and the header after it — so a
+/// fragment costs one seek and one read.
+struct TopLevelScan<'a> {
+    inner: &'a mut dyn ReadSeek,
+    /// Where the walk is.
+    pos: u64,
+    /// Where `inner` is, when known.
+    inner_pos: Option<u64>,
+    /// Bytes of the input from `window_start` on.
+    window: Vec<u8>,
+    window_start: u64,
+    /// Bytes to fetch on a miss.
+    want: usize,
+}
+
+impl<'a> TopLevelScan<'a> {
+    /// Largest block fetched ahead.
+    const MOST: usize = 1 << 20;
+
+    fn new(inner: &'a mut dyn ReadSeek) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            inner_pos: None,
+            window: Vec::new(),
+            window_start: 0,
+            want: 4096,
+        }
+    }
+
+    /// The next stretch of small reads is expected to span `bytes`.
+    fn expect(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes).unwrap_or(Self::MOST);
+        // Room for the box header that follows, and some growth.
+        self.want = (bytes + bytes / 8 + 64).clamp(512, Self::MOST);
+    }
+}
+
+impl Read for TopLevelScan<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let held = self
+            .pos
+            .checked_sub(self.window_start)
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|&at| at < self.window.len());
+        if let Some(at) = held {
+            let n = buf.len().min(self.window.len() - at);
+            buf[..n].copy_from_slice(&self.window[at..at + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.inner_pos != Some(self.pos) {
+            self.inner_pos = None;
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+            self.inner_pos = Some(self.pos);
+        }
+        if buf.len() >= self.want {
+            // A large body: straight into the caller's buffer.
+            self.inner_pos = None;
+            let n = self.inner.read(buf)?;
+            self.pos += n as u64;
+            self.inner_pos = Some(self.pos);
+            return Ok(n);
+        }
+        self.window.clear();
+        self.window.resize(self.want, 0);
+        self.window_start = self.pos;
+        self.inner_pos = None;
+        let mut got = 0;
+        while got < self.window.len() {
+            match self.inner.read(&mut self.window[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.window.clear();
+                    return Err(e);
+                }
+            }
+        }
+        self.window.truncate(got);
+        self.inner_pos = Some(self.pos + got as u64);
+        let n = buf.len().min(got);
+        buf[..n].copy_from_slice(&self.window[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for TopLevelScan<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        self.pos = match to {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d).ok_or_else(invalid)?,
+            SeekFrom::End(_) => {
+                self.inner_pos = None;
+                let p = self.inner.seek(to)?;
+                self.inner_pos = Some(p);
+                p
+            }
+        };
+        Ok(self.pos)
+    }
+}
+
 fn read_bytes_vec<R: Read + ?Sized>(r: &mut R, n: usize) -> Result<Vec<u8>> {
     // `n` derives from a box size field that is attacker-controlled
     // (`size32` is up to 4 GiB, `largesize` up to 2^64 − 1). Don't
@@ -16005,6 +17136,7 @@ mod tests {
             duration: None,
             tkhd_timestamps: super::HeaderTimestamps::default(),
             mdhd_timestamps: super::HeaderTimestamps::default(),
+            mdhd_version: 0,
             channels: None,
             sample_rate: None,
             sample_size_bits: None,
@@ -16016,7 +17148,7 @@ mod tests {
             esds_oti: None,
             stts: Vec::new(),
             stsc: Vec::new(),
-            stsz: Vec::new(),
+            stsz: super::SampleSizes::default(),
             chunk_offsets: Vec::new(),
             stss: Vec::new(),
             ctts: Vec::new(),
@@ -16711,7 +17843,7 @@ mod tests {
     #[test]
     fn expand_samples_clamps_giant_samples_per_chunk() {
         let mut t = fresh_track();
-        t.stsz = vec![1, 1, 1, 1]; // 4 samples
+        t.stsz = vec![1, 1, 1, 1].into(); // 4 samples
         t.stts = vec![(4, 100)]; // 4 samples × delta 100
         t.stsc = vec![(1, u32::MAX, 1)]; // adversarial: spc = 2^32 - 1
         t.chunk_offsets = vec![0, 100, 200, 300]; // 4 chunks
@@ -17152,6 +18284,180 @@ mod tests {
 
     /// §8.3.3.3 — `track_ID` is never zero; we silently drop zeros from
     /// the array rather than rejecting the file.
+    #[test]
+    fn empty_chunk_run_is_stepped_over_whole() {
+        // An stsc run of empty chunks reaching to a forged first_chunk
+        // of u32::MAX: walked chunk by chunk this is four billion
+        // iterations. The one sample falls back to the first chunk.
+        let mut t = fresh_track();
+        t.stsz = vec![10].into();
+        t.chunk_offsets = vec![100];
+        t.stsc = vec![(1, 0, 1), (u32::MAX, 1, 1)];
+        t.stts = vec![(1, 5)];
+        let mut out = Vec::new();
+        super::expand_samples(&t, 0, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].offset, out[0].size, out[0].duration), (100, 10, 5));
+    }
+
+    #[test]
+    fn sample_expansion_walks_irregular_tables() {
+        // Three chunks: two samples, two samples, then three; a second
+        // sample description from the third chunk on; stts and ctts
+        // runs that end before the samples do; an unsorted stss.
+        let mut t = fresh_track();
+        t.stsz = vec![1, 2, 3, 4, 5, 6, 7].into();
+        t.chunk_offsets = vec![1000, 2000, 3000];
+        t.stsc = vec![(1, 2, 1), (3, 3, 2)];
+        t.stts = vec![(2, 10), (3, 20)];
+        t.ctts = vec![(1, 5), (2, 0)];
+        t.stss = vec![5, 1];
+        let mut out = Vec::new();
+        super::expand_samples(&t, 3, &mut out).unwrap();
+        let got: Vec<(u64, u32, i64, i64, i64, bool, u32)> = out
+            .iter()
+            .map(|s| {
+                (
+                    s.offset,
+                    s.size,
+                    s.dts(),
+                    s.pts(),
+                    s.duration(),
+                    s.keyframe,
+                    s.sdi,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1000, 1, 0, 5, 10, true, 1),
+                (1001, 2, 10, 10, 10, false, 1),
+                (2000, 3, 20, 20, 20, false, 1),
+                (2003, 4, 40, 40, 20, false, 1),
+                (3000, 5, 60, 60, 20, true, 2),
+                (3005, 6, 80, 80, 0, false, 2),
+                (3011, 7, 80, 80, 0, false, 2),
+            ]
+        );
+        assert!(out.iter().all(|s| s.track_idx == 3));
+        // The last run stops at the chunks the offsets table holds;
+        // samples it leaves over sit at the start of the last chunk
+        // used.
+        t.chunk_offsets.truncate(2);
+        let mut out = Vec::new();
+        super::expand_samples(&t, 3, &mut out).unwrap();
+        assert_eq!(
+            out.iter().map(|s| s.offset).collect::<Vec<_>>(),
+            [1000, 1001, 2000, 2003, 2000, 2000, 2000]
+        );
+        // A run that reaches a chunk the table does not hold, with
+        // samples still to place, is an error.
+        t.stsc = vec![(1, 2, 1), (5, 3, 2)];
+        assert!(super::expand_samples(&t, 3, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn merged_expansion_is_the_stable_offset_sort_of_the_tracks() {
+        // Reference: expand each track on its own, in track order,
+        // then stable-sort by offset.
+        fn reference(tracks: &[super::Track]) -> Vec<(u32, u64, u32, i64)> {
+            let mut all = Vec::new();
+            for (i, t) in tracks.iter().enumerate() {
+                super::expand_samples(t, i as u32, &mut all).unwrap();
+            }
+            all.sort_by_key(|s| s.offset);
+            all.iter()
+                .map(|s| (s.track_idx, s.offset, s.size, s.dts()))
+                .collect()
+        }
+        fn merged(tracks: &[super::Track]) -> Vec<(u32, u64, u32, i64)> {
+            let mut all = Vec::new();
+            super::expand_tracks(tracks, &mut all).unwrap();
+            // Decode order within a track survives in `seq`.
+            for t in 0..tracks.len() as u32 {
+                let seqs: Vec<u64> = all
+                    .iter()
+                    .filter(|s| s.track_idx == t)
+                    .map(|s| s.seq)
+                    .collect();
+                let mut by_dts: Vec<(u64, i64)> = all
+                    .iter()
+                    .filter(|s| s.track_idx == t)
+                    .map(|s| (s.seq, s.dts()))
+                    .collect();
+                by_dts.sort();
+                assert!(by_dts.windows(2).all(|w| w[0].1 <= w[1].1));
+                let mut unique = seqs.clone();
+                unique.sort();
+                unique.dedup();
+                assert_eq!(unique.len(), seqs.len());
+            }
+            all.iter()
+                .map(|s| (s.track_idx, s.offset, s.size, s.dts()))
+                .collect()
+        }
+        let track = |sizes: &[u32], chunks: &[u64], spc: u32| {
+            let mut t = fresh_track();
+            t.stsz = sizes.to_vec().into();
+            t.chunk_offsets = chunks.to_vec();
+            t.stsc = vec![(1, spc, 1)];
+            t.stts = vec![(sizes.len() as u32, 7)];
+            t
+        };
+        let cases: Vec<Vec<super::Track>> = vec![
+            // Interleaved runs of three tracks.
+            vec![
+                track(&[5, 5, 5, 5], &[100, 140], 2),
+                track(&[10, 10], &[110, 150], 1),
+                track(&[20, 20], &[120, 160], 1),
+            ],
+            // One track after the other (no interleave at all).
+            vec![track(&[1, 2, 3], &[500], 3), track(&[4, 5, 6], &[100], 3)],
+            // Zero-size samples and offsets shared between tracks.
+            vec![
+                track(&[0, 0, 3], &[100], 3),
+                track(&[0, 2], &[100], 2),
+                track(&[1], &[100], 1),
+            ],
+            // A track whose chunks go backwards in the file.
+            vec![
+                track(&[5, 5, 5], &[300, 100, 200], 1),
+                track(&[5, 5], &[150, 250], 1),
+            ],
+            // An empty track among the others.
+            vec![track(&[], &[], 1), track(&[3, 3], &[10], 2)],
+        ];
+        for (n, tracks) in cases.iter().enumerate() {
+            assert_eq!(merged(tracks), reference(tracks), "case {n}");
+        }
+    }
+
+    #[test]
+    fn nested_wave_atoms_do_not_recurse_without_bound() {
+        // 200 000 `wave` atoms, each the sole child of the one before
+        // (1.6 MB): followed level by level this is a stack overflow.
+        let levels = 200_000usize;
+        let mut buf = Vec::with_capacity(levels * 8);
+        for i in 0..levels {
+            buf.extend_from_slice(&(((levels - i) * 8) as u32).to_be_bytes());
+            buf.extend_from_slice(b"wave");
+        }
+        let mut t = fresh_track();
+        let mut hints = super::PcmHints::default();
+        super::parse_audio_children(&buf, &mut t, &mut hints, 0).unwrap();
+        // A `wave` at a legitimate depth is still read.
+        let mut enda = 10u32.to_be_bytes().to_vec();
+        enda.extend_from_slice(b"enda");
+        enda.extend_from_slice(&1u16.to_be_bytes());
+        let mut wave = ((8 + enda.len()) as u32).to_be_bytes().to_vec();
+        wave.extend_from_slice(b"wave");
+        wave.extend_from_slice(&enda);
+        let mut hints = super::PcmHints::default();
+        super::parse_audio_children(&wave, &mut t, &mut hints, 0).unwrap();
+        assert_eq!(hints.little_endian, Some(true));
+    }
+
     #[test]
     fn parse_tref_drops_zero_track_ids() {
         let mut payload = Vec::new();
@@ -24054,6 +25360,7 @@ mod tests {
         super::parse_traf(
             &traf_body,
             0,
+            &mut None,
             &tracks,
             &mut samples,
             &mut next_dts,
@@ -24111,6 +25418,7 @@ mod tests {
         super::parse_traf(
             &traf_body,
             0,
+            &mut None,
             &tracks,
             &mut samples,
             &mut next_dts,

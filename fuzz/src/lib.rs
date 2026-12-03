@@ -150,6 +150,9 @@ pub struct Built {
     /// When `false`, only payload identity is asserted (empty-time
     /// inserts legitimately shift downstream timestamps).
     pub check_pts: bool,
+    /// `(priming, decoded length)` in frames when the plan wrote a
+    /// gapless metadata item for track 0.
+    pub gapless: Option<(u64, u64)>,
 }
 
 enum TrackKind {
@@ -181,6 +184,8 @@ pub struct MuxPlan {
     options: Mp4MuxerOptions,
     frag: Option<FragPlan>,
     check_pts: bool,
+    /// Priming of the gapless metadata item written for track 0.
+    gapless_priming: Option<u64>,
 }
 
 /// Tracks carry timestamps that rescale *exactly* through the muxer's
@@ -244,8 +249,9 @@ fn mjpeg_track(r: &mut Recipe, index: usize, start_delay_ms: i64) -> TrackPlan {
 
     let n_pkts = 1 + (r.u8() % 6) as usize;
     let mut packets = Vec::with_capacity(n_pkts);
-    // Video media is written at timescale 1000, so keep every 1/90000
-    // timestamp a whole multiple of 90 ticks (= 1 ms) for exactness.
+    // Video media is written at the stream's own 1/90000 clock; the
+    // timestamps stay whole multiples of 90 ticks (= 1 ms) so a start
+    // delay is exact in a millisecond movie timescale too.
     let mut pts = start_delay_ms * 90;
     for i in 0..n_pkts {
         let len = 1 + (r.u16() % 1024) as usize;
@@ -351,17 +357,43 @@ impl MuxPlan {
             None
         };
 
-        let options = Mp4MuxerOptions::default()
+        let mut options = Mp4MuxerOptions::default()
             // fragmented goes through open_fragmented_typed
             .with_brand(brand)
             .with_faststart(layout == 1)
             .with_fragmented(None);
+
+        // Table-shape and gapless switches, read last so earlier
+        // recipe bytes keep their meaning. None of them moves a
+        // timestamp: track-run chunks and `stz2` only reshape the
+        // sample tables, and the gapless directive is written as the
+        // metadata item alone (no edit list). Track 0 is PCM audio —
+        // the first audio stream — and holds at least one frame, so a
+        // priming of 0 or 1 frames always fits.
+        let tail = r.u8();
+        if tail & 1 == 1 {
+            options = options.with_chunking(oxideav_mp4::ChunkPolicy::TrackRuns);
+        }
+        if tail & 2 == 2 {
+            options = options.with_compact_sample_sizes(true);
+        }
+        // Fragmented plans take it too (the muxer fills the item in at
+        // the trailer) unless an empty-time gap stretches the track's
+        // timeline past its samples.
+        let gapless_ok = frag.as_ref().is_none_or(|f| f.empty_time.is_empty());
+        let gapless_priming = (gapless_ok && tail & 4 == 4).then_some(u64::from(tail >> 3) % 2);
+        if let Some(priming) = gapless_priming {
+            options = options.with_track_gapless(vec![
+                oxideav_mp4::TrackGapless::new(0, priming, 0).with_write_edit_list(false),
+            ]);
+        }
 
         MuxPlan {
             tracks,
             options,
             frag,
             check_pts,
+            gapless_priming,
         }
     }
 
@@ -437,6 +469,14 @@ impl MuxPlan {
             bytes,
             tracks,
             check_pts: self.check_pts,
+            gapless: self.gapless_priming.map(|priming| {
+                let total: i64 = self.tracks[0]
+                    .packets
+                    .iter()
+                    .map(|p| p.duration.unwrap_or(0))
+                    .sum();
+                (priming, total as u64)
+            }),
         }
     }
 
@@ -465,6 +505,7 @@ pub fn exercise_demux(data: &[u8]) {
     if data.len() < 8 {
         return;
     }
+    exercise_open_modes(data);
     let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(data.to_vec()));
     let Ok(mut dmx) = oxideav_mp4::demux::open_typed(rs, &NullCodecResolver) else {
         return;
@@ -527,7 +568,20 @@ pub fn exercise_demux(data: &[u8]) {
     // CENC aux-info carriage (saiz/saio) — seeks + bounded allocations.
     let _ = dmx.resolve_sai_aux_info();
 
-    // Bounded drain.
+    // Gapless reconciliation + roll distance, per stream.
+    for i in 0..n_streams as u32 {
+        let _ = dmx.gapless_timing(i).map(|g| g.total());
+        let _ = dmx.audio_roll_distance(i);
+    }
+    let _ = (dmx.sidxes().len(), dmx.tfras().len());
+
+    // Bounded drain, through a read-ahead block whose size the input
+    // picks: off, a few bytes, or the default.
+    match data.len() % 3 {
+        0 => dmx.set_read_block_size(0),
+        1 => dmx.set_read_block_size(1 + data.len() % 61),
+        _ => {}
+    }
     for _ in 0..MAX_PACKETS_PER_INPUT {
         if dmx.next_packet().is_err() {
             break;
@@ -542,6 +596,101 @@ pub fn exercise_demux(data: &[u8]) {
     for _ in 0..8 {
         if dmx.next_packet().is_err() {
             break;
+        }
+    }
+    // Every stream, at the extremes and at input-derived times: the
+    // indexed lookup and the roll back-up must hold on any table.
+    let pick = data
+        .iter()
+        .fold(0i64, |a, &b| a.wrapping_mul(31).wrapping_add(i64::from(b)));
+    for i in 0..n_streams as u32 {
+        for target in [i64::MIN, -1, pick % 100_000, pick, i64::MAX] {
+            if dmx.seek_to(i, target).is_ok() {
+                let _ = dmx.next_packet();
+            }
+        }
+    }
+}
+
+/// A regular movie's sample tables are read on demand; any other is
+/// expanded into a record per sample at open. The two must be
+/// indistinguishable: the same streams, the same packets in the same
+/// order, the same landing for a seek and the same packets after it.
+/// Panics where they differ.
+pub fn exercise_open_modes(data: &[u8]) {
+    let open = |expanded: bool| {
+        let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(data.to_vec()));
+        if expanded {
+            oxideav_mp4::demux::open_typed_expanded(rs, &NullCodecResolver)
+        } else {
+            oxideav_mp4::demux::open_typed(rs, &NullCodecResolver)
+        }
+    };
+    let (mut a, mut b) = match (open(false), open(true)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(_), Err(_)) => return,
+        (a, b) => panic!(
+            "open modes: one opens, the other does not: {:?} / {:?}",
+            a.err().map(|e| e.to_string()),
+            b.err().map(|e| e.to_string())
+        ),
+    };
+    assert_eq!(
+        format!("{:?}", a.streams()),
+        format!("{:?}", b.streams()),
+        "open modes: streams"
+    );
+    assert_eq!(a.chapters().len(), b.chapters().len(), "open modes: chapters");
+    let brief = |r: oxideav_core::Result<oxideav_core::Packet>| match r {
+        Ok(p) => format!(
+            "s{} pts {:?} dts {:?} dur {:?} key {} discard {} len {}",
+            p.stream_index,
+            p.pts,
+            p.dts,
+            p.duration,
+            p.flags.keyframe,
+            p.flags.discard,
+            p.data.len()
+        ),
+        Err(e) => format!("error (eof {})", e.is_eof()),
+    };
+    for k in 0..MAX_PACKETS_PER_INPUT {
+        let (pa, pb) = (brief(a.next_packet()), brief(b.next_packet()));
+        assert_eq!(pa, pb, "open modes: packet {k}");
+        if pa == "error (eof true)" {
+            break;
+        }
+    }
+    let pick = data
+        .iter()
+        .fold(0i64, |x, &y| x.wrapping_mul(131).wrapping_add(i64::from(y)));
+    for i in 0..a.streams().len() as u32 {
+        for target in [
+            i64::MIN,
+            -1,
+            0,
+            pick % 1000,
+            pick % 100_000,
+            pick % 10_000_000,
+            pick,
+            i64::MAX,
+        ] {
+            let (ra, rb) = (a.seek_to(i, target), b.seek_to(i, target));
+            assert_eq!(
+                ra.as_ref().ok(),
+                rb.as_ref().ok(),
+                "open modes: stream {i} seek to {target}"
+            );
+            if ra.is_err() {
+                continue;
+            }
+            for k in 0..6 {
+                assert_eq!(
+                    brief(a.next_packet()),
+                    brief(b.next_packet()),
+                    "open modes: stream {i} packet {k} after a seek to {target}"
+                );
+            }
         }
     }
 }

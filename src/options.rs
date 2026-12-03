@@ -17,6 +17,7 @@
 /// * [`Mp4`](BrandPreset::Mp4): `mp42` / `isom mp42 mp41 iso2`
 /// * [`Mov`](BrandPreset::Mov): `qt  ` / `qt  `
 /// * [`Ismv`](BrandPreset::Ismv): `iso4` / `iso4 piff iso6 isml`
+/// * [`M4a`](BrandPreset::M4a): `M4A ` / `M4A mp42 isom`
 /// * [`Custom`](BrandPreset::Custom): caller-supplied major + compatible list
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -27,6 +28,10 @@ pub enum BrandPreset {
     Mov,
     /// Microsoft Smooth Streaming / ISMV — `major=iso4`, compatible=`iso4 piff iso6 isml`.
     Ismv,
+    /// MPEG-4 audio file (`.m4a`) — `major=M4A `, compatible=`M4A mp42
+    /// isom`. Some readers consult the `iTunSMPB` gapless item
+    /// ([`TrackGapless`]) only in a file of this major brand.
+    M4a,
     /// Custom brand with an explicit major + compatible list.
     Custom {
         major: [u8; 4],
@@ -41,6 +46,7 @@ impl BrandPreset {
             BrandPreset::Mp4 => *b"mp42",
             BrandPreset::Mov => *b"qt  ",
             BrandPreset::Ismv => *b"iso4",
+            BrandPreset::M4a => *b"M4A ",
             BrandPreset::Custom { major, .. } => *major,
         }
     }
@@ -51,6 +57,7 @@ impl BrandPreset {
             BrandPreset::Mp4 => vec![*b"isom", *b"mp42", *b"mp41", *b"iso2"],
             BrandPreset::Mov => vec![*b"qt  "],
             BrandPreset::Ismv => vec![*b"iso4", *b"piff", *b"iso6", *b"isml"],
+            BrandPreset::M4a => vec![*b"M4A ", *b"mp42", *b"isom"],
             BrandPreset::Custom { compatible, .. } => compatible.clone(),
         }
     }
@@ -385,6 +392,104 @@ impl TrackEditList {
     }
 }
 
+/// Gapless audio timing for one track, written by the muxer.
+///
+/// An audio encoder puts `priming` samples of delay ahead of the
+/// signal and pads the last frame with `remainder` samples. This
+/// directive records both so a reader can cut the decoded audio to
+/// the original length, in up to two carriages:
+///
+/// * **Edit list + roll group** ([`Self::write_edit_list`], on by
+///   default): one `elst` entry with `media_time = priming` and
+///   `segment_duration` = the valid length (ISO/IEC 14496-12 §8.6.6),
+///   plus a `roll` sample group whose `roll_distance` is
+///   [`Self::roll_distance`] (§10.1) marking the edit as excluding
+///   encoder delay. `segment_duration` is in the movie timescale,
+///   which [`Mp4MuxerOptions::movie_timescale`] therefore defaults to
+///   this track's sample rate; forcing another value (1000, say)
+///   rounds the valid length down to that resolution.
+/// * **`iTunSMPB` freeform item** ([`Self::write_itunsmpb`], on by
+///   default): `moov/udta/meta/ilst/----` with the sample-exact
+///   priming, padding and valid counts. One per file, so only the
+///   first audio stream may carry it. Readers that take the item into
+///   account may do so only for an `.m4a`-branded file:
+///   [`BrandPreset::M4a`].
+///
+/// `priming`, `remainder` and `valid` are in the track's media
+/// timescale, which this muxer sets to the stream's sample rate — i.e.
+/// they are sample counts at the rate the sample entry declares. When
+/// `valid` is `None` it is derived at finalisation as the track's
+/// total duration minus `priming` and `remainder`. A fragmented
+/// output writes its `moov` before any sample: with `valid` given
+/// both carriages are complete in the init segment; without it the
+/// edit is first written in the §8.6.6.1 open-ended form
+/// (`segment_duration = 0`) with a zeroed item, and `write_trailer`
+/// seeks back and fills both in — so a stream cut before the trailer,
+/// or an init segment copied away early, still carries the priming.
+///
+/// Packets are written as they are: the first packet sits at media
+/// time zero whatever its timestamp, and the edit list alone moves the
+/// presentation start. The demux dual is `Mp4Demuxer::gapless_timing`.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TrackGapless {
+    /// Index into the muxer's `streams` slice. Must be an audio stream.
+    pub stream_index: usize,
+    /// Encoder delay: samples to drop before the first valid one.
+    pub priming: u64,
+    /// Padding after the last valid sample.
+    pub remainder: u64,
+    /// Valid sample count; `None` derives it from the track duration.
+    pub valid: Option<u64>,
+    /// Write the `elst` entry and the `roll` sample group.
+    pub write_edit_list: bool,
+    /// Write the `iTunSMPB` freeform metadata item.
+    pub write_itunsmpb: bool,
+    /// `roll_distance` of the `roll` group (§10.1.1.3): `-1` — one
+    /// packet of decoder pre-roll — unless set otherwise. `0` is not a
+    /// legal distance and omits the group.
+    pub roll_distance: i16,
+}
+
+impl TrackGapless {
+    /// Gapless timing for `stream_index` with both carriages enabled.
+    pub fn new(stream_index: usize, priming: u64, remainder: u64) -> Self {
+        Self {
+            stream_index,
+            priming,
+            remainder,
+            valid: None,
+            write_edit_list: true,
+            write_itunsmpb: true,
+            roll_distance: -1,
+        }
+    }
+
+    /// Set `valid`.
+    pub fn with_valid(mut self, valid: Option<u64>) -> Self {
+        self.valid = valid;
+        self
+    }
+
+    /// Set `write_edit_list`.
+    pub fn with_write_edit_list(mut self, write_edit_list: bool) -> Self {
+        self.write_edit_list = write_edit_list;
+        self
+    }
+
+    /// Set `write_itunsmpb`.
+    pub fn with_write_itunsmpb(mut self, write_itunsmpb: bool) -> Self {
+        self.write_itunsmpb = write_itunsmpb;
+        self
+    }
+
+    /// Set `roll_distance`.
+    pub fn with_roll_distance(mut self, roll_distance: i16) -> Self {
+        self.roll_distance = roll_distance;
+        self
+    }
+}
+
 /// Per-track CENC protection signalling for the muxer (ISO/IEC
 /// 14496-12 §8.12 envelope + ISO/IEC 23001-7 §4.1 carriage).
 ///
@@ -594,6 +699,28 @@ impl TrackHeaderTimestamps {
     }
 }
 
+/// The media timescale (`mdhd`, ISO/IEC 14496-12 §8.4.2) to write one
+/// stream at, overriding the muxer's own choice: see
+/// [`Mp4MuxerOptions::track_timescales`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackTimescale {
+    /// Index into the `streams` slice handed to the muxer.
+    pub stream_index: usize,
+    /// Ticks a second; not zero.
+    pub timescale: u32,
+}
+
+impl TrackTimescale {
+    /// `timescale` ticks a second for stream `stream_index`.
+    pub fn new(stream_index: usize, timescale: u32) -> Self {
+        Self {
+            stream_index,
+            timescale,
+        }
+    }
+}
+
 /// How the non-fragmented muxer groups a track's samples into chunks
 /// (ISO/IEC 14496-12 §8.7.4). Whatever the policy, a chunk also ends
 /// when another track's sample is written after it, since a chunk is a
@@ -608,6 +735,12 @@ pub enum ChunkPolicy {
     /// A chunk ends after each packet whose `flags.unit_boundary` is set,
     /// so the caller decides the interleave and the chunk sizes.
     PacketBoundaries,
+    /// A chunk is a whole run of one track's consecutive samples — it
+    /// ends only when another track's sample follows, or after 1024
+    /// samples. The chunk tables then describe the interleave the
+    /// caller wrote and nothing finer, which is the smallest `stco` /
+    /// `stsc` a given `mdat` layout allows.
+    TrackRuns,
 }
 
 /// Runtime options controlling how the MP4 muxer shapes its output.
@@ -732,6 +865,42 @@ pub struct Mp4MuxerOptions {
     pub pssh: Vec<crate::cenc::PsshBox>,
     /// How samples are grouped into chunks (non-fragmented output).
     pub chunking: ChunkPolicy,
+    /// Write each track's sample sizes as the compact `stz2` table
+    /// (§8.7.3.3: 4, 8 or 16 bits a sample) instead of `stsz` (32 bits
+    /// a sample) when every size fits 16 bits and they are not all
+    /// equal. `false` by default: `stsz` is the form every reader
+    /// knows. Non-fragmented output only (a fragmented `moov` holds no
+    /// samples).
+    pub compact_sample_sizes: bool,
+    /// Gapless audio timing per track: encoder priming and end padding
+    /// written as an edit list with a `roll` group and/or the
+    /// `iTunSMPB` metadata item. Empty by default (nothing written).
+    /// See [`TrackGapless`].
+    pub track_gapless: Vec<TrackGapless>,
+    /// The `mvhd` timescale (§8.2.2), which is also the unit of `tkhd`
+    /// durations and of every `elst` `segment_duration`.
+    ///
+    /// `None` (the default) picks it: the media timescale — the sample
+    /// rate — of the first track with a [`TrackGapless`] edit list, so
+    /// that edit list is sample-exact, and `1000` otherwise (the
+    /// historical value). `Some(n)` fixes it; zero is rejected at
+    /// `open`.
+    pub movie_timescale: Option<u32>,
+    /// Media timescales (`mdhd`, §8.4.2) chosen by the caller, one
+    /// [`TrackTimescale`] per stream to override. A stream without one
+    /// gets the timescale its own clock asks for: the sample rate for
+    /// audio, otherwise the denominator of its time base (`1/24` → 24,
+    /// `1001/30000` → 30000), so every timestamp is a whole number of
+    /// ticks; a stream with no usable time base gets a multiple of its
+    /// frame rate, else 90000. Timestamps that are not whole ticks of a
+    /// chosen timescale are rounded to the nearest tick one by one, so
+    /// the error never exceeds half a tick and does not accumulate.
+    ///
+    /// A muxer opened through the container registry has no
+    /// `Mp4MuxerOptions`: there the same choice is the stream option
+    /// `mp4.timescale` (`StreamInfo::params.options`), which an entry
+    /// here overrides.
+    pub track_timescales: Vec<TrackTimescale>,
 }
 
 impl Mp4MuxerOptions {
@@ -815,6 +984,41 @@ impl Mp4MuxerOptions {
         self.chunking = chunking;
         self
     }
+
+    /// Set `compact_sample_sizes`.
+    pub fn with_compact_sample_sizes(mut self, compact_sample_sizes: bool) -> Self {
+        self.compact_sample_sizes = compact_sample_sizes;
+        self
+    }
+
+    /// Set `track_gapless`.
+    pub fn with_track_gapless(mut self, track_gapless: Vec<TrackGapless>) -> Self {
+        self.track_gapless = track_gapless;
+        self
+    }
+
+    /// Set `movie_timescale`.
+    /// Write stream `stream_index` at the media timescale `timescale`
+    /// (see [`Mp4MuxerOptions::track_timescales`]); a second call for
+    /// the same stream replaces the first.
+    pub fn with_track_timescale(mut self, stream_index: usize, timescale: u32) -> Self {
+        self.track_timescales
+            .retain(|t| t.stream_index != stream_index);
+        self.track_timescales
+            .push(TrackTimescale::new(stream_index, timescale));
+        self
+    }
+
+    /// Replace the whole [`Mp4MuxerOptions::track_timescales`] list.
+    pub fn with_track_timescales(mut self, track_timescales: Vec<TrackTimescale>) -> Self {
+        self.track_timescales = track_timescales;
+        self
+    }
+
+    pub fn with_movie_timescale(mut self, movie_timescale: u32) -> Self {
+        self.movie_timescale = Some(movie_timescale);
+        self
+    }
 }
 
 impl Default for Mp4MuxerOptions {
@@ -833,6 +1037,10 @@ impl Default for Mp4MuxerOptions {
             track_header_timestamps: Vec::new(),
             pssh: Vec::new(),
             chunking: ChunkPolicy::default(),
+            compact_sample_sizes: false,
+            track_gapless: Vec::new(),
+            movie_timescale: None,
+            track_timescales: Vec::new(),
         }
     }
 }
@@ -881,6 +1089,127 @@ impl Mp4MuxerOptions {
         self.track_header_timestamps
             .iter()
             .find(|c| c.stream_index == stream_index)
+    }
+
+    /// The movie timescale to write: the caller's, else the media
+    /// timescale of the first track with a gapless edit list
+    /// (`media_time_scale` maps a stream index to it), else
+    /// `automatic` — the timescale on which the automatic edit lists
+    /// are exact — else 1000.
+    pub(crate) fn resolve_movie_timescale(
+        &self,
+        media_time_scale: impl Fn(usize) -> u32,
+        automatic: Option<u32>,
+    ) -> u32 {
+        self.movie_timescale
+            .or_else(|| {
+                self.track_gapless
+                    .iter()
+                    .find(|g| g.write_edit_list)
+                    .map(|g| media_time_scale(g.stream_index))
+                    .filter(|&scale| scale != 0)
+            })
+            .or(automatic.filter(|&scale| scale != 0))
+            .unwrap_or(1000)
+    }
+
+    /// The media timescale the caller chose for `stream_index`.
+    pub(crate) fn timescale_for(&self, stream_index: usize) -> Option<u32> {
+        self.track_timescales
+            .iter()
+            .find(|t| t.stream_index == stream_index)
+            .map(|t| t.timescale)
+    }
+
+    /// Reject, at `open`, a [`TrackTimescale`] of zero or for a stream
+    /// that does not exist.
+    pub(crate) fn validate_track_timescales(
+        &self,
+        stream_count: usize,
+    ) -> oxideav_core::Result<()> {
+        for t in &self.track_timescales {
+            if t.stream_index >= stream_count {
+                return Err(oxideav_core::Error::invalid(format!(
+                    "mp4 muxer: track_timescales stream_index {} out of range ({} streams)",
+                    t.stream_index, stream_count
+                )));
+            }
+            if t.timescale == 0 {
+                return Err(oxideav_core::Error::invalid(format!(
+                    "mp4 muxer: track_timescales entry for stream {} is zero",
+                    t.stream_index
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The [`TrackGapless`] directive targeting `stream_index`, if any.
+    pub(crate) fn gapless_for(&self, stream_index: usize) -> Option<&TrackGapless> {
+        self.track_gapless
+            .iter()
+            .find(|g| g.stream_index == stream_index)
+    }
+
+    /// Reject, at `open`, a zero movie timescale and [`TrackGapless`]
+    /// directives that could not be written faithfully: a stream slot
+    /// that does not exist or is not audio, two directives for one
+    /// stream, an edit list requested next to an explicit
+    /// [`TrackEditList`] for the same stream, and an `iTunSMPB` item
+    /// (one per file, read back against the first audio track) on any
+    /// other stream or with counts past its 32-bit fields.
+    pub(crate) fn validate_track_gapless(
+        &self,
+        streams: &[oxideav_core::StreamInfo],
+    ) -> oxideav_core::Result<()> {
+        use oxideav_core::{Error, MediaType};
+        if self.movie_timescale == Some(0) {
+            return Err(Error::invalid(
+                "mp4 muxer: movie_timescale must be non-zero",
+            ));
+        }
+        let first_audio = streams
+            .iter()
+            .position(|s| s.params.media_type == MediaType::Audio);
+        for (n, g) in self.track_gapless.iter().enumerate() {
+            let i = g.stream_index;
+            let Some(s) = streams.get(i) else {
+                return Err(Error::invalid(format!(
+                    "mp4 muxer: track_gapless stream_index {i} out of range ({} streams)",
+                    streams.len()
+                )));
+            };
+            if s.params.media_type != MediaType::Audio {
+                return Err(Error::invalid(format!(
+                    "mp4 muxer: track_gapless stream {i} is not an audio stream"
+                )));
+            }
+            if self.track_gapless[..n].iter().any(|o| o.stream_index == i) {
+                return Err(Error::invalid(format!(
+                    "mp4 muxer: two track_gapless directives for stream {i}"
+                )));
+            }
+            if g.write_edit_list && self.track_edit_lists.iter().any(|e| e.stream_index == i) {
+                return Err(Error::invalid(format!(
+                    "mp4 muxer: stream {i} has both an explicit track_edit_lists entry \
+                     and a track_gapless edit list"
+                )));
+            }
+            if g.write_itunsmpb {
+                if Some(i) != first_audio {
+                    return Err(Error::invalid(format!(
+                        "mp4 muxer: the iTunSMPB item describes the first audio stream; \
+                         stream {i} is not it (clear write_itunsmpb)"
+                    )));
+                }
+                if g.priming > u64::from(u32::MAX) || g.remainder > u64::from(u32::MAX) {
+                    return Err(Error::invalid(
+                        "mp4 muxer: iTunSMPB priming / remainder exceed 32 bits",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reject [`TrackHeaderTimestamps`] entries that name a stream slot

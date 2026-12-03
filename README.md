@@ -102,8 +102,8 @@ Sample-entry FourCCs resolve to these codec ids:
 
 | FourCC                   | Codec id                                |
 |--------------------------|-----------------------------------------|
-| `mp4a`                   | `aac` (default); esds OTI refines to `mp3` (0x69/0x6B), `ac3` (0xA5), `eac3` (0xA6), `dts` (0xA9) |
-| `mp4v`                   | `mpeg4video` (default); esds OTI refines to `mpeg1video`, `mpeg2video`, `h264`, `h265`, `mjpeg` |
+| `mp4a`                   | `aac` (no esds, OTI 0x40 / 0x66–0x68); esds OTI refines to `mp3` (0x69/0x6B), `ac3` (0xA5), `eac3` (0xA6), `dts` (0xA9); any other OTI is `mp4a:0x<oti>` |
+| `mp4v`                   | `mpeg4video` (no esds, OTI 0x20); esds OTI refines to `mpeg1video`, `mpeg2video`, `h264`, `h265`, `mjpeg`, `jpeg2000`; any other OTI is `mp4v:0x<oti>` |
 | `alac`                   | `alac`                                  |
 | `fLaC` / `flac`          | `flac`                                  |
 | `Opus` / `opus`          | `opus`                                  |
@@ -118,6 +118,8 @@ Sample-entry FourCCs resolve to these codec ids:
 | `av01`                   | `av1`                                   |
 | `jpeg` / `mjpa` / `mjpb` | `mjpeg`                                 |
 | `s263` / `h263`          | `h263`                                  |
+| `cvid` / `rle ` / `png ` / `gif ` / `tiff` / `SVQ1` / `SVQ3` / `dvc ` / `dvcp` | `cinepak` / `qtrle` / `png` / `gif` / `tiff` / `svq1` / `svq3` / `dvvideo` (QuickTime compression types) |
+| `ima4` / `.mp3` / `ms\0\x55` / `ms\0\x02` / `ms\0\x11` | `adpcm_ima_qt` / `mp3` / `mp3` / `adpcm_ms` / `adpcm_ima_wav` (QuickTime sound formats) |
 | `lpcm` / `sowt` / `twos` | `pcm_s16le` (endianness of `twos` is not re-swapped) |
 | `tx3g`                   | `mov_text` (3GPP TS 26.245 timed text — "movtext") |
 | `text`                   | `text` (QuickTime plain text)            |
@@ -129,8 +131,36 @@ Sample-entry FourCCs resolve to these codec ids:
 | any other                | `mp4:<fourcc>` — callers can register their own decoder |
 
 - Codec-specific config records (`avcC`, `hvcC`, `av1C`, `vpcC`,
-  `dfLa`, `dOps`, `dac3`, `dec3`, esds DSI) are forwarded as
-  `extradata`.
+  `dfLa`, `dac3`, `dec3`, esds DSI) are forwarded as `extradata`; an
+  Opus `dOps` box is rebuilt into the RFC 7845 §5.1 identification
+  header (`OpusHead`, version 1, little-endian fields).
+- Audio stream parameters follow the codec configuration where the
+  sample entry cannot be trusted: AAC rate and channel count from the
+  AudioSpecificConfig, FLAC rate / channels / depth from STREAMINFO,
+  ALAC from the magic cookie (the entry's 16.16 `samplerate` cannot
+  hold 64 kHz and above).
+- Uncompressed audio (`ipcm` / `fpcm`, `sowt` / `twos` / `in24` /
+  `in32` / `fl32` / `fl64` / `raw ` / `lpcm`, and `ulaw` / `alaw`)
+  counts one table sample per audio frame. Frames lasting one media
+  tick are delivered up to 1024 to a packet — fewer at the end of a
+  chunk, where the frame duration changes, and at an edit boundary —
+  and `Mp4Demuxer::samples` lists those packets. Big-endian samples
+  are delivered little-endian.
+- Cover art: every image (well-known `data` type JPEG / PNG / BMP,
+  QuickTime File Format Table 3-5) of the movie's metadata item list
+  is an entry of `Demuxer::attached_pictures()`, the first one as the
+  front cover. Metadata values are decoded by their type indicator
+  (UTF-8, UTF-16, big-endian integers); a binary value is not surfaced
+  as text.
+- Chapters: `Demuxer::chapters()` lists the samples of the text track
+  that a `chap` track reference names (QuickTime File Format, "Chapter
+  Lists") — title from the text sample, start and end from its
+  timestamps. The text track stays a stream.
+- `StreamInfo::start_time` is the timestamp of the first presented
+  packet (not before the start of the first edit);
+  `StreamInfo::duration` is the media header's duration, or, for a
+  track with fragments or an unknown (all-ones) duration, the end of
+  its last sample.
 - Video stream parameters state what the decoder will emit:
   `pixel_format` from `avcC` (SPS, or the record's high-profile fields
   when it holds no SPS), `hvcC` and `av1C`, and for VP9 from the first
@@ -201,8 +231,9 @@ Sample-entry FourCCs resolve to these codec ids:
   subtracts the trim point, a dwell (`media_rate_integer = 0`) inserts
   presentation time without consuming media, and multi-segment lists
   hop each mapped media range onto its presentation position
-  (`segment_duration` is rescaled movie→media timescale with
-  saturating 128-bit math; a zero duration is the §8.6.6.1 open-ended
+  (edit boundaries are summed in the movie timescale and each is
+  converted to the nearest media tick, with saturating 128-bit math;
+  a zero duration is the §8.6.6.1 open-ended
   "from `media_time` onwards" form). Media the list never presents —
   decode pre-roll before the first mapped composition time (e.g.
   priming samples ahead of a trim) and ranges excised between
@@ -1455,9 +1486,12 @@ parentheses):
 - `mp3` → `mp4a` with `esds` `objectTypeIndication = 0x6B` (MPEG-1 audio;
   no DecoderSpecificInfo — the demuxer's OTI refinement resolves it back
   to `mp3`)
-- `opus` → `Opus` with `dOps` (extradata is the demuxer's surfaced form,
-  the Ogg `OpusHead` a decoder reads; the write side turns it back into
-  the big-endian, version-0 dOps body, the read side the other way)
+- `opus` → `Opus` with `dOps` (extradata is the RFC 7845 §5.1
+  identification header, `OpusHead`…, as the demuxer reports it and as
+  an Ogg source hands it over; it is rewritten into the box's layout —
+  version 0, big-endian fields — on write and back on read. Extradata
+  without the magic, or with the magic in front of a version-0 body, is
+  written as the box body unchanged)
 - `alac` → `alac` with `alac` magic-cookie config child (extradata is the
   cookie; the FullBox version/flags word is added on write / stripped on
   read)
@@ -1472,6 +1506,11 @@ parentheses):
 - `h263` → `s263`, with a `d263` config child when extradata is present
   (opaque symmetric carriage; the demuxer surfaces the `d263` body)
 - `mjpeg` → `jpeg`
+- `mpeg4video` → `mp4v` with `esds` `objectTypeIndication = 0x20`
+  (extradata, the headers down to the VOL, as DecoderSpecificInfo)
+- `mpeg1video` / `mpeg2video` / `jpeg2000` → `mp4v` with `esds`
+  `objectTypeIndication` 0x6A / 0x61 / 0x6E (ISO/IEC 14496-1 Table 5;
+  no DecoderSpecificInfo)
 - `mov_text` → `tx3g` (3GPP TS 26.245 timed text) — `text` handler + `nmhd`
 - `webvtt` → `wvtt` (BMFF §12.6.3.2 XMLSubtitleSampleEntry sibling) — `subt` handler + `sthd`
 - `ttml` → `stpp` (BMFF §12.6.3.2 XMLSubtitleSampleEntry) — `subt` + `sthd`
@@ -1484,7 +1523,66 @@ For the subtitle codecs the muxer accepts the demuxer's surfaced
 strings), so a demux → mux round-trip preserves the inner config.
 
 Other codec ids fail with `Error::Unsupported` at `open`, never at
-`write_packet` time.
+`write_packet` time. Demuxed but not written back: `prores` (the
+sample entry type is the profile, which the stream parameters do not
+state), `dts` (needs the `ddts` record), `vorbis`, and every
+`mp4:<fourcc>` format.
+
+#### Black-box matrix
+
+Two tests run against `ffmpeg` / `ffprobe` (and `mpv` when present)
+and skip without them; nothing they generate is committed.
+
+`tests/blackbox_matrix.rs` (foreign → ours): **827 files, 827 agree**
+(ffmpeg 9.0.1; 197 more combinations the tool declines to write). Every
+codec the tool muxes into `mp4` / `mov` / `3gp` / `m4a` / `ismv`, every
+`-movflags` layout and their combinations (fragmented by key frame /
+duration / size / every frame, `empty_moov`, `default_base_moof`,
+`separate_moof`, `omit_tfhd_offset`, `dash`, `cmaf`, `global_sidx`,
+`negative_cts_offsets`, `frag_discont`, `delay_moov`, `isml`, hybrid),
+rate × channel-count and size × pixel-format × GOP sweeps, start
+offsets, VFR, one-sample and two-minute files, subtitles, chapters,
+cover art, `cenc` protection. Compared per track with what the reader
+reports: packet count, payload hash, pts / dts / duration, key-frame
+and discard flags, codec id, time base, dimensions, rate, channels,
+configuration record, start time. Where this crate reports something
+else on purpose the test states the rule:
+
+- signed composition offsets — CT = DT + offset (§8.6.1.3), where the
+  reader moves the stream's pts or dts by a constant;
+- QuickTime partial sync samples (`stps`) are not key frames;
+- with a global `sidx` the `trun` sample flags, not the index, say
+  which samples are sync samples;
+- an attached picture is an `attached_pictures()` entry, not a stream;
+  timecode, hint and chapter text tracks stay streams;
+- big-endian PCM is delivered little-endian; FLAC extradata keeps the
+  metadata block header; ALAC extradata is the cookie without its box.
+
+`tests/blackbox_mux.rs` (ours → foreign, and foreign → ours →
+foreign): 48 source clips (two of them demuxed only) × 10 writer modes
+(progressive, faststart, `mov` and `ismv` brands, 64-bit `mdat`,
+track-run chunks + `stz2`, four fragmented shapes) = **460 files, 0
+differences**. The reader must
+report for each rewritten file the packets and stream parameters of
+the original, print nothing, decode it to the same output (sample-table
+files; a fragmented one must decode cleanly), and its own copy of the
+file must match its copy of the original; this crate must read its own
+file back to the packets it was given; `mpv` must play it to the end.
+
+Per codec the tool writes into these containers — (a) demuxed with the
+right codec id and configuration, (b) written back:
+
+| | (a) and (b) | (a) only | neither |
+|---|---|---|---|
+| video | H.264 (`avc1` / `avc3` in, `avc1` out), HEVC (`hvc1` / `hev1` in, `hvc1` out), AV1, VP9, MPEG-4 Part 2, MPEG-1 / MPEG-2 (`mp4v`), MJPEG, H.263, JPEG 2000 (`mp4v`) | ProRes, PNG (`png `), QuickTime Animation, SVQ1, DV | DNxHD, CineForm, FFV1, Dirac, v210, H.261, and MPEG-1 / -2 / JPEG 2000 under the tool's QuickTime types `m1v ` / `m2v1` / `mjp2` (all `mp4:<fourcc>`); PNG as `mp4v` (`mp4v:0x6d`) |
+| audio | AAC LC / HE / HEv2, MP3, MP2 (as `mp3`), AC-3, E-AC-3, Opus, FLAC, ALAC, PCM s8 / s16 / s24 / s32 / f32 / f64 (either byte order in, little-endian out), G.711 A-law / µ-law | DTS, IMA ADPCM (`ima4`), PCM u8 | TrueHD (`mlpa`), iLBC |
+| other | `mov_text` / `tx3g` | TTML (`stpp`), QuickTime `text`, timecode (`tmcd`), RTP hint tracks | — |
+
+Never checked against an outside stream: VP8 (the tool does not write
+it into these containers), `webvtt` / `sbtt` / `stxt` tracks, the
+writer's `ttml` entry, `cbcs` / `cbc1` / `cens` protection (the tool writes `cenc`
+only), this crate's own CENC writer, `stz2` and `co64` *input*, the
+`meta` item boxes.
 
 #### CENC protected-track muxing
 
@@ -1554,15 +1652,128 @@ plaintext, for every §10 scheme (`cenc` / `cbc1` / `cens` / `cbcs`,
 full-sample + subsample + pattern + constant-IV shapes) and across
 key-rotation boundaries.
 
-Edit lists (`edts`/`elst`, ISO/IEC 14496-12 §8.6.5–6) are emitted
-per-track when the first packet has a positive presentation timestamp:
-a leading empty edit (`media_time = -1`) of the start delay (in the
-movie timescale) followed by a `media_time = 0` segment for the track
-duration, so a player offsets the track start instead of beginning at
-presentation time 0. Version 0 (32-bit) by default, auto-promoting to
-version 1 (64-bit) for over-32-bit durations. Tracks starting at PTS 0
-get no `edts`. Controlled by `Mp4MuxerOptions::write_edit_list`
-(default `true`).
+#### Timing
+
+Every packet comes back from a written file with the presentation
+time, decode time and duration it went in with.
+
+**Media timescale** (`mdhd`, ISO/IEC 14496-12 §8.4.2), per track, in
+this order:
+
+1. the caller's choice:
+   `Mp4MuxerOptions::default().with_track_timescale(stream_index, 12288)`,
+   or — for a muxer opened by name through the container registry,
+   which takes no options — the stream option `mp4.timescale`
+   (`stream.params.options.insert("mp4.timescale", "12288")`); the
+   muxer option wins, and a stream option that is not a positive
+   32-bit integer is refused at `open`;
+2. an audio stream: its sample rate, so a tick is one audio frame;
+3. the stream's own clock, the denominator of its reduced time base —
+   `1/24` → 24, `1001/30000` → 30000, `1/1000` → 1000, `1/90000` →
+   90000 — so every timestamp is a whole number of ticks;
+4. a stream with no usable time base, or one finer than 10 MHz (where
+   a 32-bit sample duration lasts minutes): the smallest power-of-two
+   multiple of its frame rate's numerator that reaches 10000 — 24 →
+   12288, 25 → 12800, 30000/1001 → 30000 — so frames of that rate are
+   whole ticks;
+5. 90000.
+
+**Decode times.** A sample table stores a duration per sample and
+every decode time is the sum of the durations before it (§8.6.1.2), so
+the durations written are the steps between the packets' decode times,
+not the packets' own `duration` fields — which need not add up to the
+timestamps (a millisecond clock at 24000/1001 fps says 42, 42, 41, …;
+variable durations under reordering are presentation-order steps;
+subtitle cues leave gaps). The last sample of a track has no
+successor: it gets its stated duration, else the duration of the
+sample before it, else one frame period when the stream states a
+frame rate, else one tick. A packet without timestamps continues from
+the end of the one before it; timestamps that stand still fall back
+to the stated durations.
+
+**Rounding.** A timestamp that is not a whole number of ticks (only
+possible under a caller-chosen timescale, rule 4 or 5, a packet
+stamped in another time base than its stream, or audio stamped in
+something other than its sample rate) is rounded to the nearest tick
+on its own, and durations are differences of rounded times: the error
+of any timestamp is at most half a tick however long the track, and
+nothing is truncated. A composition offset (`ctts`, `trun`) is the
+rounded presentation time minus the decode time the table gives the
+sample.
+
+**Limits.** `stts` / `trun` durations are 32 bits: a single sample
+longer than 2³² ticks is refused with an error naming the option
+above (at a microsecond clock that is 71 minutes). Track, media and
+movie durations, edit-list fields and `tfdt` switch to their 64-bit
+box versions when a value needs them.
+
+**Edit lists and header durations.** Media time 0 is the first
+sample's decode time, and an automatic edit list (`edts`/`elst`,
+§8.6.5–6) puts the samples back where the packets said: an empty edit
+(`media_time = -1`) when the first presented time is after 0, then one
+edit from the media time of the first presented time — which skips
+decode pre-roll at negative times (audio encoder priming, the decode
+delay of a stream with B-frames) — to the end of the presented range.
+Nothing is written when that mapping is the identity. Version 0
+(32-bit) by default, version 1 for larger values. Controlled by
+`Mp4MuxerOptions::write_edit_list` (default `true`). The lengths of
+edits are movie-timescale ticks, so the movie timescale (`mvhd`) is
+chosen to hold them exactly: the least common multiple of the media
+timescales of the tracks that get an automatic edit list, taken up to
+millisecond resolution (24 → 1008, 30000 with 48000 → 240000); the
+first such audio track's sample rate when no 32-bit value is a common
+multiple; 1000 when no track gets one. `tkhd` durations are the sum of
+the track's edits, or without an edit list the media duration, to the
+nearest movie tick (§8.3.2); `mvhd` is the longest track; `mdhd` is
+the sum of the sample durations.
+
+The fragmented muxer writes its init segment before the first packet:
+it reserves 64 bytes (a `free` box) in each `trak` and, when a track's
+first fragment is flushed, replaces them by the edit list — open-ended
+(`segment_duration = 0`, §8.6.6.1) — if one is needed. Not knowing
+which tracks will need one, its movie timescale is the common multiple
+of all the media timescales (or the first audio track's sample rate,
+or 1000 with automatic edit lists off). Each fragment's `tfdt` is the
+decode time of its first sample: where a fragment went out before the
+next packet of a track arrived, and that packet turns out later than
+the last sample's stated duration said, the `tfdt` extends that sample
+(§8.8.12.1). A trailing sample whose packet stated no duration is
+not guessed at: it waits for the next fragment.
+
+Measured by `tests/blackbox_timing.rs` (`ffmpeg` / `ffprobe` 9.0.1 and
+`mpv` 0.41 as black-box tools): synthetic timelines laid over real
+H.264 and AAC packets — 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60
+and 120 fps; packets stamped one tick a frame (`1/24`, `1001/30000`),
+in `1/1000`, in `1/90000` and in `1/30000`-style clocks; constant and
+variable frame durations; with and without decode-order reordering;
+with and without stated durations; no audio, AAC at 44.1 kHz and at
+48 kHz; a start delay; 1 frame to 1 minute (2 hours with
+`OXIDEAV_MP4_TIMING_LONG=1`); progressive, faststart and fragmented
+(by time and by key frame). For each file the black-box reader's
+per-packet report (`-show_packets`: pts, dts, duration, compared as
+exact rationals, never as rounded seconds) and its `r_frame_rate` /
+`avg_frame_rate` for a constant rate must equal what went in; so must
+this crate's own demuxer; and so must both again after a black-box
+stream copy of the file (ours → black-box remux → black-box reader and
+ours). All 1630 timelines are exact, and so are the 15 two-hour
+ones of the long run (up to 864 000 video frames and 337 500 audio
+packets a file, held to the black-box reader and this crate's
+demuxer).
+
+| | before | after |
+|---|---|---|
+| timelines read back exact by every reader | 986 of 1630 | 1630 of 1630 |
+| black-box reader, file as written | 1036 | 1630 |
+| this crate's demuxer, file as written | 986 | 1630 |
+| constant rate reported as the frame rate | 1051 of 1150 | 1150 of 1150 |
+
+What was wrong before, by size: decode times summed from stated
+durations (every rounded clock, every variable-rate stream with
+reordering), one-tick durations for packets that state none, start
+delays truncated to milliseconds on the way in and again on the way
+out. `tests/timing_exact.rs` runs 3200 such timelines through this
+crate's demuxer without tools, and checks the header and edit-list
+fields byte by byte.
 
 Explicit per-track edit lists: `Mp4MuxerOptions::track_edit_lists` (a
 list of `TrackEditList` records, each a `stream_index` plus
@@ -1576,8 +1787,11 @@ governs only the automatic behaviour). Serialised through
 out-of-range stream indices fail at `open`, never at `write_trailer`.
 This is the write-side dual of `Mp4Demuxer::edit_list`: a remuxer
 carries a source's elst across by feeding the demuxed slice straight
-back in (mind the §8.6.6.3 unit split — `segment_duration` is movie
-timescale, which this muxer writes as 1000). The same option drives
+back in (mind the §8.6.6.3 unit split — `segment_duration` is in the
+movie timescale; set `Mp4MuxerOptions::movie_timescale` to the
+source's — left unset next to explicit edit lists it is the sample
+rate of an audio track with an automatic edit list, in a fragmented
+file of the first audio track, else 1000). The same option drives
 the fragmented muxer's init segment: the list is written into the
 init-`moov` trak, where the §8.6.6.1 zero-`segment_duration` form is
 the idiomatic choice ("the edit provides the offset for the movie and
@@ -1586,20 +1800,65 @@ subsequent movie fragments") — e.g. a `media_time = 1024, duration =
 across every fragment.
 
 Gapless audio timing: `Mp4Demuxer::gapless_timing(stream)` returns a
-`demux::GaplessTiming` — encoder `priming`, `valid` and `remainder`
-sample counts, plus the `GaplessSource` they came from — for an audio
-track that carries them: the iTunes `iTunSMPB` freeform item (M4A;
-fields two to four of its hex string, applied to the first audio
-track), else a single-entry `elst` on a track with an AAC `roll`
-sample group (`priming = media_time`, `valid = segment_duration`,
-`remainder` = the last frame's unused tail), and `None` otherwise —
-the "assume 2112 for AAC" fallback is reader policy and stays with the
-caller. Counts are in samples at the stream's reported `sample_rate`:
-an HE-AAC file that stores the core rate in its `mp4a` entry keeps its
-counts in core-rate frames, and they are scaled by the SBR factor to
-match the reported output rate. The same four values appear on the
+`demux::GaplessTiming` — encoder `priming` (the start skip), `valid`
+(the exact length of the original signal) and `remainder` (the end
+trim) in samples at the stream's reported `sample_rate`, the
+`GaplessSource` they came from, and a `conflict` flag. Three carriages
+are read and reconciled:
+
+| Carriage | Read as | Exactness |
+|---|---|---|
+| One media edit (after any leading empty edits) on a track with a `roll` / `prol` sample group (§8.6.6, §10.1; QuickTime File Format appendix G) | `priming = media_time`, `valid = segment_duration`, remainder = rest of the track; source `elst` | one movie-timescale tick |
+| `iTunSMPB` freeform item (first audio track) | priming / padding / original length fields; source `iTunSMPB` | sample-exact |
+| The same single media edit with no roll group, when it trims anything | as above; source `elst-trim` | one movie-timescale tick |
+
+Precedence when two are present: an item and an edit list that agree
+(equal priming, valid lengths within one movie tick, or an open-ended
+`segment_duration == 0` edit) yield the item's sample-exact numbers.
+A *signalled* edit list that disagrees with the item wins — it is the
+normative timeline and what the packet timestamps and `discard` flags
+already reflect — unless it describes more samples than the track
+holds while the item does not. A *plain* edit list that disagrees
+loses to the item (without the roll group an edit list says nothing
+about encoder delay). Either disagreement sets `conflict`. With no
+carriage the result is `None` — the "assume 2112 for AAC" fallback is
+reader policy and stays with the caller. An HE-AAC file that stores
+the core rate in its `mp4a` entry keeps its counts in core-rate
+frames; they are scaled by the SBR factor to match the reported
+output rate. The track's decoded length is the sum of its sample
+durations, a shortened final duration of an otherwise constant-frame
+compressed track counting as a whole frame. The values are mirrored on the
 stream's options as `gapless_priming` / `gapless_valid` /
-`gapless_remainder` / `gapless_source` (`"iTunSMPB"` or `"elst"`).
+`gapless_remainder` / `gapless_source` (plus `gapless_conflict = 1`),
+and the roll group's `roll_distance` is available as
+`Mp4Demuxer::audio_roll_distance(stream)` / the `audio_roll_distance`
+option. A packet the edit list cuts into (it starts before the edit
+but ends inside it) is delivered as presented, not `discard`: part of
+its output is on the timeline and the cut inside it is the consumer's.
+
+The muxers write the same carriages from
+`Mp4MuxerOptions::track_gapless`, a list of
+`TrackGapless::new(stream_index, priming, remainder)` directives:
+an `elst` entry plus a `roll` group (`with_write_edit_list`, default
+on; `with_roll_distance`, default `-1`) and the `iTunSMPB` item under
+`moov/udta/meta/ilst` (`with_write_itunsmpb`, default on). The valid
+length is the finished track's duration minus priming and remainder,
+or `with_valid(Some(n))`. A fragmented output writes its `moov`
+first: with the valid length stated both carriages are complete in
+the init segment; without it the edit is written open-ended
+(`segment_duration = 0`) with a zeroed item, and `write_trailer` seeks
+back and fills both in, so a stream cut before its trailer still
+carries the priming (a zeroed item reads as no item). `Mp4MuxerOptions::movie_timescale` sets the `mvhd` timescale; left
+unset it is the sample rate of the first track with a gapless edit
+list (so that edit list is sample-exact on its own), else the one the
+automatic edit lists ask for (see Timing above), and 1000 otherwise. `BrandPreset::M4a` writes the `M4A ` major brand: a
+black-box reader (run by `tests/gapless_mux.rs` when installed)
+reports the written priming / valid / remainder for the edit list
+alone, the item alone and both together, and consults the item only
+under that brand. Directives that cannot be written faithfully
+(non-audio stream, two per stream, an explicit `track_edit_lists`
+entry for the same stream, an item for a stream other than the first
+audio one, counts that overrun the track) are refused.
 iTunes freeform `----` items (`mean` / `name` / `data`) reach
 `metadata()` as `----:<mean>:<name>` with their trimmed string value.
 
@@ -1762,7 +2021,9 @@ samples are flushed, then one standalone gap fragment
 media timescale) — per §8.8.8.1 the traf has no `trun` and no `mdat`
 follows. The track's running decode time advances by the gap, so
 subsequent fragments' `tfdt` (and the next `sidx`'s earliest
-presentation time) land after it. The gap fragment consumes a
+presentation time) land after it — packets whose own timestamps
+already skip the gap stay where they say, packets that carry on as if
+nothing was inserted are moved past it. The gap fragment consumes a
 `mfhd.sequence_number` but gets no `styp` / `sidx` / `tfra` entry (a
 timeline artefact, not an addressable segment). Per §8.8.7.1
 ("It is an error to make a presentation that has both edit lists in
@@ -1852,36 +2113,175 @@ it.
 
 ### Seek strategy
 
-`seek_to(stream, pts)` tries three strategies in order, picking the
-first that applies:
+`seek_to(stream, pts)` positions the demuxer so that decoding from the
+next packet gives correct output at `pts`, and returns the
+presentation time of the packet it landed on:
 
-1. **`tfra` fast-path (ISO/IEC 14496-12 §8.8.11).** If the file has
-   a trailing `mfra` whose `tfra` indexes the requested track, the
-   demuxer binary-searches the `tfra` time table for the largest
-   `time ≤ pts`, translates the result to a `moof_offset`, and
-   snaps to the first keyframe at-or-after that offset. O(log N) on
-   `tfra` + a one-fragment-bounded sample-list scan.
-2. **`sidx` fast-path (ISO/IEC 14496-12 §8.16.3).** If no `tfra`
-   covers the track but the file carries one or more `sidx` boxes
-   whose `reference_id` matches the track's `track_ID`, the demuxer
-   walks every matching `sidx`, expands its references into virtual
-   `(EPT, byte_offset)` anchors, and picks the latest anchor whose
-   decode-time start is at-or-before `pts` (translated from the
-   track's media timescale into the sidx timescale per §8.16.3).
-   Both on-the-wire shapes are handled: a single `sidx` indexing
-   every subsegment (DASH on-demand profile) and one `sidx` per
-   subsegment (DASH live profile / what our own muxer emits).
-   Hierarchical (nested) sidx references are walked for byte-range
-   accounting only — they don't carry a media-time anchor we can
-   land on. Timescale conversion uses `u128` arithmetic so the
-   multiply doesn't overflow for long-duration tracks even when the
-   track's media timescale and the sidx's timescale differ (per the
-   spec-permitted but DASH-IF-deprecated case).
-3. **Linear scan fallback.** Walks the sample table picking the
-   last keyframe at-or-before `pts`. This is the unconditional
-   safety net — when neither index applies, or when the indexed
-   offset doesn't resolve cleanly (corrupt index, mdat layout the
-   file lied about), `seek_to` still returns a correct cursor.
+- `pts` is on the **presentation timeline**: the composition time
+  (ISO/IEC 14496-12 §8.6.1.3, decode time plus `ctts` / `trun`
+  offset) after the edit list (§8.6.6) — the same timeline packet
+  `pts` values are on. A start-delay empty edit, a trimming edit and
+  B-frame reordering are therefore already accounted for.
+- The landing packet is the stream's **last sync sample whose
+  presentation time is at or before `pts`**, or the first sync sample
+  when `pts` precedes them all. Under a trimming edit list, target 0
+  lands on the sync sample the first presented picture depends on,
+  which sits before the edit and carries a negative timestamp.
+- For an **audio stream with a `roll` / `prol` sample group** (§10.1)
+  the landing point is moved back by the roll distance (one packet for
+  AAC's `-1`), then — for `prol`, where not every sample is a sync
+  sample — to the sync sample at or before it, so the decoder has its
+  pre-roll before the target.
+- The lookup is the same for sample-table files and fragmented ones,
+  with or without `sidx` / `mfra`: those indexes let a reader locate a
+  fragment it has not read, and this demuxer has every fragment's
+  samples in hand (they remain available through `sidxes()` /
+  `tfras()` / `ssixes()` for byte-range planning). Their times are
+  also media times, not presentation times, so answering from the
+  samples is what keeps a seek exact under an edit list.
+
+The lookup is a binary search over a per-stream index of sync samples
+(presentation time → position), built on the stream's first seek: 16
+bytes per sync sample of the streams actually seeked, nothing for a
+demuxer that never seeks. `tests/seek_exact.rs` checks every target
+time across small self-muxed files against a scan of the packet list,
+for the progressive, faststart and fragmented layouts (indexed and
+not, fragments that start off a sync sample), with composition
+offsets, start delays, trimming edit lists and audio roll distances.
+
+### Throughput
+
+`benches/throughput.rs` (`cargo bench --bench throughput`, no harness)
+muxes 2 000 001 interleaved packets (one video frame, two audio
+packets, repeated; 24–63 and 16 byte payloads) into a progressive file
+and 300 000 into a fragmented one (4000 one-second fragments), then
+times each stage. Medians of 3–5 runs on a shared, loaded machine
+(an arm64 desktop; expect ±30 % between runs):
+
+| Stage | Before | After |
+|---|---|---|
+| `open`, progressive, 2 M samples | 140 ms | 25–49 ms (9 ms since tables are read on demand) |
+| `seek_to`, progressive, per seek | 902 µs | 1.1 µs (3 µs since tables are read on demand) |
+| `seek_to`, fragmented, per seek | 155 µs | 0.17 µs |
+| open + read every packet, `std::fs::File`, progressive | 2996 ms | 111–141 ms |
+| open + read every packet, `std::fs::File`, fragmented | 466 ms | 45–66 ms |
+| `next_packet`, in memory | 43–48 ms (≈ 45 M packets/s) | unchanged |
+| `moov` size, 2 M samples, default options | 15.36 MiB | 10.28 MiB |
+| `moov` size, `TrackRuns` + `compact_sample_sizes` | — | 5.82 MiB |
+| `write_trailer`, progressive | 14–16 ms | 14–16 ms (7 ms compact) |
+| `write_packet` | ≈ 30 M packets/s progressive, ≈ 11 M fragmented | 35 M progressive, 14 M fragmented (exact-timing clock with a 64-bit fast path; same run, same load: 29 M and 11 M before) |
+
+Stage breakdown of the 140 ms `open` before the pass: expanding the
+sample tables 97 ms, parsing `moov` 24 ms, sorting into file order
+15 ms, the rest 4 ms. Expansion built four per-sample side tables and
+a hash set of sync samples and re-summed each chunk's sizes per
+sample (quadratic in samples per chunk); it is now a pull walk of run
+cursors per track, and the tracks are merged into file order as they
+are walked, which removes the sort (a track whose own offsets go
+backwards falls back to sorting). Parsing copied each box body once
+per nesting level (six copies of a sample table); bodies are now
+borrowed. Two smaller per-sample passes run only for the files that
+need them (fragments; a gapless carriage). Reading through a
+file was two system calls per packet; `next_packet` now fills a
+64 KiB read-ahead block (`Mp4Demuxer::set_read_block_size`, `0` =
+off, which also frees the block: the trade is 64 KiB per demuxer).
+Seeking scanned every sample; it is a binary search over a lazily
+built index (16 bytes per sync sample of the streams seeked).
+
+On the write side the sync-sample table of an all-sync track is no
+longer written (§8.6.2.1: absent means every sample is a sync sample)
+— a third of the `moov` above. Two opt-in table shapes shrink it
+further: `ChunkPolicy::TrackRuns` (a chunk is a whole run of one
+track's consecutive samples, capped at 1024, so `stco` / `stsc`
+describe the interleave and nothing finer) and
+`Mp4MuxerOptions::compact_sample_sizes` (`stz2`, §8.7.3.3: 4, 8 or 16
+bits a sample when the sizes fit). Both are off by default: one chunk
+per video sample and `stsz` are the shapes every reader handles.
+
+A movie whose samples all sit in its sample tables (no movie
+fragments) is read from those tables as packets are asked for: `open`
+keeps the tables as the file states them — run-length where the file
+is (4 bytes a sample of varying size, 8 or 12 a run of durations,
+offsets or chunks) — and a cursor per track, and the tracks are merged
+into file order a packet at a time. A seek places every cursor by
+table arithmetic (time-to-sample runs → sample, sample-to-chunk runs →
+chunk, chunk offset plus the sizes before it in the chunk), with a
+per-stream list of sync samples built on the stream's first seek. The
+packets, their order, and where a seek lands are those of the expanded
+tables: `tests/on_demand.rs`, the three black-box matrices and the
+`demux` fuzz target open every file both ways and compare. Two kinds
+of file are still expanded into a 56-byte record per packet at `open`:
+one with movie fragments (every `moof` is parsed up front, which is
+what its accessors and seeking rest on), and one whose tables are
+irregular (chunk offsets that go backwards or overlap, sample-to-chunk
+runs out of order or short of the sample count, an unsorted sync
+table).
+
+Large files from a black-box muxer, this round (`examples/mp4time.rs`
+under `/usr/bin/time -l`, medians of three runs, files in the page
+cache, on a shared machine under heavy load — compare within a row):
+
+| File | | Before | After |
+|---|---|---|---|
+| 2 h Opus in 2.5 ms packets, 41 MiB (2.88 M samples, chunks of 95 580) | `open` | 39.8 ms | 5.3 ms |
+| | peak resident set | 246 MiB | 26 MiB |
+| | read every packet | 53 ms | 71 ms |
+| | `seek_to` | 7.5 µs | 0.4 µs |
+| 2 h 60 fps H.264 with B-frames + AAC, 48 MiB (769 501 samples), progressive | `open` | 20.7 ms | 7.8 ms |
+| | peak resident set | 66 MiB | 29 MiB |
+| | read every packet | 22.9 ms | 32.6 ms |
+| | `seek_to` | 0.34 µs | 4.4 µs |
+| the same, moov first | `open` / peak | 18.1 ms / 66 MiB | 5.7 ms / 29 MiB |
+| the same, fragmented at every key frame (7200 fragments) | `open`, from a file | 37–40 ms | 24.5 ms |
+| | `open`, from memory | 22 ms | 22 ms |
+| | peak resident set | 53 MiB | 53 MiB |
+| 1 h PCM s24 stereo 48 kHz `.mov`, 989 MiB (172.8 M table samples) | `open` / peak | 2.5 ms / 15 MiB | 1.5 ms / 8 MiB |
+| | `seek_to` | 0.45 µs | 2.1 µs |
+
+Reading every packet now includes walking the tables (the work `open`
+used to do), so it is slower by about what `open` gained on a file
+read to the end; open-then-read-all is 93 → 76 ms on the Opus file and
+level on the video one. A seek on a stream with a sync table places
+every track through half a dozen binary searches instead of indexing
+one array: microseconds either way. The fragmented file's gain is the
+top-level box walk, which went through the input one header, one body
+and one skip at a time — five system calls a fragment — and now reads
+a window sized by the last `moof`: one seek and one read a fragment.
+Its 22 ms in memory is the fragments themselves (12 ms parsing 14 400
+track runs into 769 501 records) and is unchanged.
+
+The pass before that one, which stopped expanding constant-size
+tables of uncompressed audio and shrank the per-sample record (same
+method; "After" here is the "Before" of the table above, measured on a
+quieter machine):
+
+| File | Stage | Before | After |
+|---|---|---|---|
+| 10 min PCM s16 stereo 48 kHz, `.mov`, 110 MiB (28.8 M table samples) | `open` | 354 ms | 0.47 ms |
+| | read every packet | 427 ms (28.8 M packets) | 10.3 ms (28 125 packets, 10.6 GiB/s) |
+| | `seek_to` | 85 µs | 0.07 µs |
+| | peak resident set | 2751 MiB | 5 MiB |
+| 60 min PCM s24 stereo 48 kHz, `.mov`, 989 MiB (172.8 M table samples) | `open` / read / peak | not run (≈ 16 GiB of records) | 2.8 ms / 134 ms / 18 MiB |
+| 2 h Opus in 2.5 ms packets, 38.5 MiB (2.88 M samples) | `open` | 33.7 ms | 33.6 ms |
+| | read every packet | 37.6 ms | 36.5 ms (79 M packets/s) |
+| | peak resident set (with the seek index) | 290 MiB | 246 MiB |
+| 20 min 720p H.264 + AAC, 585 MiB, progressive | `open` / read | 2.0 ms / 58 ms | 2.1 ms / 57 ms (10 GiB/s) |
+| the same, fragmented at every key frame | `open` / read | 4.6 ms / 54 ms | 4.6 ms / 55 ms |
+
+The per-sample record went from 72 to 56 bytes (presentation times are
+derived from the media decode time, the composition offset and the
+edit's shift instead of being stored twice).
+
+Bounds on hostile input (audited by reading, and fuzzed): every box
+body is read with the declared size as a limit, never as an
+allocation; table reservations are capped by the bytes that back the
+table; a constant-size `stsz` may not describe more bytes than the
+file has, and all tracks together may not describe more than two
+samples per byte of file; fragment runs draw on a whole-file sample
+budget; a 64-bit `largesize` and a size-zero trailing box (to end of
+file) are accepted at the top level; the one recursive walker
+(`wave` atoms) is depth-limited; run-length tables are walked by
+cursors bounded by the sample count, whatever counts they claim.
 
 ### Not (yet) supported
 
@@ -1944,7 +2344,9 @@ cargo +nightly fuzz run cenc_roundtrip   # encrypt∘decrypt identity
   public accessor set (CENC / PIFF / `emsg` / HEIF item resolution /
   edit lists / fragment records / `resolve_sai_aux_info` so the
   attacker-controlled `saiz`/`saio` seek + §7.1 cell-parse path is
-  covered), a 256-packet drain, and both seek paths. Asserts
+  covered), gapless reconciliation and roll distances, a 256-packet
+  drain through a read-ahead block of input-chosen size, and seeks on
+  every stream at the extremes and at input-derived times. Asserts
   open-or-error, never a panic / abort / OOM.
 - **`box_parsers`** — hostile bytes through every standalone public
   box parser, asserting a **parse∘build fixed-point** wherever the
@@ -1954,7 +2356,8 @@ cargo +nightly fuzz run cenc_roundtrip   # encrypt∘decrypt identity
   re-demux byte-exactly (payloads + pts) across plain / faststart /
   fragmented (incl. `styp` + `sidx`/`mfra`) layouts, with pts identity
   held exact through the media↔movie timescale rescale and a
-  start-delay `elst`.
+  start-delay `elst`; recipes also switch on track-run chunks, `stz2`
+  sizes and a gapless metadata item, which must read back as written.
 - **`structured_mutate`** — writer-shaped fixtures with fuzz-directed
   byte flips, truncations, and targeted overwrites right after the
   sample-table / fragment / index FourCCs the offset walkers
@@ -1973,8 +2376,10 @@ regression artefacts live under `fuzz/corpus/<target>/`. The fuzz
 crate has its own `[workspace]` and a committed `Cargo.lock` for
 reproducibility; a daily `Fuzz` workflow runs the whole battery. The
 corpus includes muxer-produced fragmented seeds — a sealed-`mehd` file
-with an empty-time gap fragment, and a senc-stripped CENC file
-carrying the `saiz`/`saio` aux-info form.
+with an empty-time gap fragment, a senc-stripped CENC file carrying
+the `saiz`/`saio` aux-info form, and gapless audio files (edit list +
+`roll` group + metadata item; a fragmented one filled in at the
+trailer; one whose carriages contradict each other).
 
 Pinned regressions worth calling out:
 
